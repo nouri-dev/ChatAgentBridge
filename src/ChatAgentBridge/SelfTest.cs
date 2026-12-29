@@ -710,6 +710,7 @@ public static class SelfTest
 
             var prose = "در فایل Models/Comment.cs این خط را اضافه کن:\n```csharp\n" +
                 "    public int Id { get; set; }\n" +
+                "    public bool Approved { get; set; }\n" +
                 "    public bool AutoFilled { get; set; }\n" +
                 "    public string Text { get; set; } = \"\";\n```\n";
             var filled = AutoFill.Convert(root, BridgeConfig.Load(root), prose);
