@@ -55,7 +55,7 @@ public static class Commands
         // Make sure packs/backups can never be committed by accident.
         var gitignore = Path.Combine(root, ".gitignore");
         var existing = File.Exists(gitignore) ? File.ReadAllText(gitignore) : "";
-        var additions = new[] { ".chatbridge/", "context-pack.md", "CONTINUE_PROJECT.md", "repomix-output.*" }
+        var additions = new[] { ".chatbridge/", "context-pack.md", "context-pack-part*.md", "CONTINUE_PROJECT.md", "repomix-output.*" }
             .Where(e => !existing.Contains(e)).ToList();
         if (additions.Count > 0)
             File.AppendAllText(gitignore,
@@ -105,7 +105,8 @@ public static class Commands
 
     // ---------------------------------------------------------------- pack
     public sealed record PackResult(
-        string OutPath, int Tokens, int Budget, List<string> Skipped);
+        string OutPath, int Tokens, int Budget, List<string> Skipped,
+        string Mode = "feature", string DossierId = "");
 
     public static int Pack(string[] args)
     {
@@ -119,6 +120,8 @@ public static class Commands
         var root = Path.GetFullPath(a.ProjectPath);
         var config = BridgeConfig.Load(root);
         var task = a.Get("task") ?? throw new BridgeException("--task \"...\" is required");
+        var mode = PackModes.Get(a.Get("mode"));
+        var errorText = a.Get("error");
         var budget = a.GetInt("budget", config.Budget);
         var mapBudget = a.GetInt("map-tokens", config.MapTokens);
         var outPath = a.Get("out") ?? Path.Combine(root, "context-pack.md");
@@ -229,6 +232,17 @@ public static class Commands
         sb.AppendLine();
         sb.AppendLine(task);
         sb.AppendLine();
+        sb.AppendLine($"## Mode: {mode.Persian} ({mode.Id})");
+        sb.AppendLine(mode.Instructions);
+        sb.AppendLine();
+        if (!string.IsNullOrWhiteSpace(errorText))
+        {
+            sb.AppendLine("## Error text");
+            sb.AppendLine("```");
+            sb.AppendLine(errorText.Trim());
+            sb.AppendLine("```");
+            sb.AppendLine();
+        }
         sb.AppendLine(PackInstructions);
 
         var projectContext = Path.Combine(root, ".chatbridge", "PROJECT_CONTEXT.md");
@@ -251,6 +265,13 @@ public static class Commands
         {
             sb.AppendLine("## Recent task history");
             sb.AppendLine(history);
+            sb.AppendLine();
+        }
+        // Recent build failures and rejected patches: do not repeat them.
+        if (TaskDossier.ReadRecentErrors(root, count: 5) is { } recentErrors)
+        {
+            sb.AppendLine("## اشتباه‌های قبلی را تکرار نکن (recent errors and rejected patches)");
+            sb.AppendLine(recentErrors);
             sb.AppendLine();
         }
 
@@ -332,9 +353,27 @@ public static class Commands
         }
         if (tokens > budget)
             Console.WriteLine("WARNING: still over budget. Narrow --files or raise --budget deliberately.");
+
+        // Task dossier: task + pack now, reply + result on apply.
+        var dossierId = TaskDossier.Create(
+            root, task, mode, fullFiles.Select(f => f.RelativePath), budget, pack);
+        Console.WriteLine($"Task dossier: .chatbridge/tasks/{dossierId}");
+
+        if (a.Get("split") is not null)
+        {
+            var parts = MessageFlow.SplitPack(pack, a.GetInt("split", 12000));
+            var dir = Path.GetDirectoryName(Path.GetFullPath(outPath))!;
+            var stem = Path.GetFileNameWithoutExtension(outPath);
+            for (var i = 0; i < parts.Count; i++)
+                File.WriteAllText(Path.Combine(dir, $"{stem}-part{i + 1}.md"), parts[i]);
+            Console.WriteLine(
+                $"Split into {parts.Count} numbered message(s): {stem}-part1.md .. {stem}-part{parts.Count}.md");
+            Console.WriteLine("Paste them in order; only the last part asks for the answer.");
+        }
+
         Console.WriteLine("Paste the pack into your web chatbot, save its reply, then: chatbridge apply . --response reply.md");
         RecentProjects.Register(root);
-        return new PackResult(outPath, tokens, budget, skippedReport);
+        return new PackResult(outPath, tokens, budget, skippedReport, mode.Id, dossierId);
     }
 
     // Persian concept -> English identifier usually used in code.
@@ -471,18 +510,47 @@ public static class Commands
         if (!File.Exists(responsePath))
             throw new BridgeException($"Response file not found: {responsePath}");
 
-        var patches = Patcher.Parse(File.ReadAllText(responsePath));
-        if (patches.Count == 0)
-            throw new BridgeException(
-                "No patch blocks found. The chatbot must reply with <<<FILE ...>>> blocks (see pack instructions).");
+        var responseText = File.ReadAllText(responsePath);
+        var mode = PackModes.Get(a.Get("mode"));
+        var dossierId = a.Get("task-dir");
 
-        var plan = Patcher.Plan(root, patches); // validates everything before touching disk
+        // Incomplete-reply detection before anything is previewed/applied.
+        var check = MessageFlow.CheckReply(responseText);
+        foreach (var warning in check.Warnings)
+            Console.WriteLine($"هشدار پاسخ ناقص: {warning}");
+        if (!check.IsComplete && check.ContinueMessage is not null)
+        {
+            Console.WriteLine("پیام ادامه برای چت‌بات:");
+            Console.WriteLine(check.ContinueMessage);
+        }
+
+        List<PlannedChange> plan;
+        try
+        {
+            var patches = Patcher.Parse(responseText);
+            if (patches.Count == 0)
+                throw new BridgeException(
+                    "No patch blocks found. The chatbot must reply with <<<FILE ...>>> blocks (see pack instructions).");
+            plan = Patcher.Plan(root, patches); // validates everything before touching disk
+        }
+        catch (BridgeException ex)
+        {
+            TaskDossier.AppendError(root, TaskDossier.Categorize(ex.Message), ex.Message);
+            throw;
+        }
         Patcher.PrintPreview(plan);
 
         if (a.Has("dry-run"))
         {
             Console.WriteLine("Dry run: nothing was changed.");
             return 0;
+        }
+        if (!check.IsComplete)
+        {
+            TaskDossier.AppendError(root, "incomplete",
+                string.Join(" ", check.Warnings), plan.Select(p => p.RelativePath));
+            throw new BridgeException(
+                "پاسخ چت‌بات ناقص است و اعمال نشد؛ پیام ادامه را برایش بفرست و پاسخ کامل را دوباره بده.");
         }
 
         if (!a.Has("yes"))
@@ -506,8 +574,13 @@ public static class Commands
         if (a.Has("no-build")) build = null;
         if (a.Has("no-test")) test = null;
 
-        void LogHistory(string result) => ProjectMemory.AppendHistory(
-            root, a.Get("task"), plan.Select(p => p.RelativePath), result);
+        void LogHistory(string result)
+        {
+            ProjectMemory.AppendHistory(
+                root, a.Get("task"), plan.Select(p => p.RelativePath), result,
+                $"{mode.Persian} ({mode.Id})");
+            TaskDossier.Complete(root, dossierId, responseText, plan, result, backup);
+        }
 
         if (build is not null)
         {
@@ -515,6 +588,9 @@ public static class Commands
             if (exit != 0)
             {
                 LogHistory($"ناموفق — Build شکست خورد (exit {exit})");
+                TaskDossier.AppendError(root, "build",
+                    $"دستور: {build} (exit {exit})\n{FirstErrorLines(buildLog)}",
+                    plan.Select(p => p.RelativePath));
                 var errorPack = WriteErrorPack(root, build, exit, buildLog, plan);
                 Console.Error.WriteLine($"BUILD FAILED. Error pack written: {errorPack}");
                 Console.Error.WriteLine("Paste it into the chatbot for a fixing patch, or restore the backup.");
@@ -527,6 +603,9 @@ public static class Commands
             if (exit != 0)
             {
                 LogHistory($"ناموفق — تست‌ها شکست خوردند (exit {exit})");
+                TaskDossier.AppendError(root, "test",
+                    $"دستور: {test} (exit {exit})\n{FirstErrorLines(testLog)}",
+                    plan.Select(p => p.RelativePath));
                 var errorPack = WriteErrorPack(root, test, exit, testLog, plan);
                 Console.Error.WriteLine($"TESTS FAILED. Error pack written: {errorPack}");
                 Console.Error.WriteLine("Paste it into the chatbot for a fixing patch, or restore the backup.");
@@ -541,6 +620,33 @@ public static class Commands
         else
         {
             LogHistory("اعمال شد — بدون Build/Test");
+        }
+        return 0;
+    }
+
+    /// <summary>First error-looking lines of a build/test log, capped.</summary>
+    public static string FirstErrorLines(string log)
+    {
+        var lines = Util.NormalizeNewlines(log).Split('\n')
+            .Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+        var errors = lines.Where(l =>
+            l.Contains("error", StringComparison.OrdinalIgnoreCase)
+            || l.Contains("FAILED", StringComparison.OrdinalIgnoreCase)).Take(8).ToList();
+        return string.Join("\n", errors.Count > 0 ? errors : lines.TakeLast(5));
+    }
+
+    // ---------------------------------------------------------- git-status
+    public static int GitStatusCommand(string[] args)
+    {
+        var a = new Args(args);
+        var root = Path.GetFullPath(a.ProjectPath);
+        var result = GitStatus.Check(root);
+        Console.WriteLine(result.Message);
+        foreach (var line in result.Changed) Console.WriteLine($"  {line}");
+        if (result.Stat.Length > 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine(result.Stat);
         }
         return 0;
     }

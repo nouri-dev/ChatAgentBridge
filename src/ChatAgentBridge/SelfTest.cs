@@ -303,6 +303,127 @@ public static class SelfTest
                 && tabPage.Payload.Contains("بستهٔ ادامهٔ کار")
                 && !tabPage.Payload.Contains("__RECENT__"));
 
+            // ---- v0.6 checks ------------------------------------------------
+            var modeExpectations = new Dictionary<string, string>
+            {
+                ["feature"] = "Mode: feature development",
+                ["bugfix"] = "root cause",
+                ["review"] = "ordered by severity",
+                ["refactor"] = "Behavior must stay exactly the same",
+                ["learn"] = "simple",
+            };
+            var modesOk = true;
+            foreach (var (modeId, expected) in modeExpectations)
+            {
+                var modePackPath = Path.Combine(root, $"mode-{modeId}.md");
+                var modeArgs = new List<string> { root, "--task", "Comment work",
+                    "--files", "Models/Comment.cs", "--mode", modeId,
+                    "--out", modePackPath };
+                if (modeId == "bugfix") { modeArgs.Add("--error"); modeArgs.Add("NullReferenceException at Comment"); }
+                Commands.Pack(modeArgs.ToArray());
+                var modePack = File.ReadAllText(modePackPath);
+                modesOk &= modePack.Contains(expected)
+                    && modePack.Contains($"({modeId})")
+                    && (modeId != "bugfix" || modePack.Contains("NullReferenceException"));
+            }
+            Check("each pack mode adds its instructions", modesOk);
+
+            var longText = string.Join("\n",
+                Enumerable.Range(1, 60).Select(i => $"line {i} " + new string('x', 40))) + "\n";
+            var parts = MessageFlow.SplitPack(longText, 500);
+            var reassembled = string.Concat(parts.Select(part =>
+                part[(part.IndexOf('\n') + 1)..]));
+            Check("split pack parts have numbered prefixes and reassemble",
+                parts.Count > 1
+                && parts[0].Contains("بخش 1 از")
+                && parts[0].Contains("هنوز پاسخ نده")
+                && parts[^1].Contains("بخش آخر")
+                && parts[^1].Contains("حالا پاسخ بده")
+                && reassembled == longText);
+            var splitPackPath = Path.Combine(root, "split-pack.md");
+            Commands.Pack([root, "--task", "Comment split", "--files", "Models/Comment.cs",
+                "--out", splitPackPath, "--split", "2000"]);
+            Check("CLI pack --split writes numbered part files",
+                File.Exists(Path.Combine(root, "split-pack-part1.md"))
+                && File.ReadAllText(Path.Combine(root, "split-pack-part1.md"))
+                    .Contains("هنوز پاسخ نده"));
+
+            Check("incomplete reply: unclosed block is detected",
+                !MessageFlow.CheckReply(
+                    "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\nx\n<<<REPLACE>>>\ny\n").IsComplete);
+            Check("incomplete reply: no patch blocks is detected",
+                !MessageFlow.CheckReply("Here is my explanation without patches.").IsComplete);
+            Check("complete reply has no incompleteness warning",
+                MessageFlow.CheckReply(previewReply).IsComplete);
+            var incompletePreview = UiPost("/api/preview", UiBody(new
+            {
+                path = root,
+                response = "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\nx\n<<<REPLACE>>>\ny\n",
+            }));
+            Check("ui preview returns warnings and continue message for cut-off reply",
+                incompletePreview.Status == 200
+                && incompletePreview.Payload.Contains("warnings")
+                && incompletePreview.Payload.Contains("continueMessage")
+                && incompletePreview.Payload.Contains("ناقص"));
+
+            var dossierPack = Commands.PackCore([root, "--task", "Star comments",
+                "--files", "Models/Comment.cs", "--mode", "feature",
+                "--out", Path.Combine(root, "dossier-pack.md")]);
+            var dossierDir = Path.Combine(root, ".chatbridge", "tasks", dossierPack.DossierId);
+            Check("pack creates a task dossier with task and pack",
+                dossierPack.DossierId.Length > 0
+                && File.Exists(Path.Combine(dossierDir, "task.md"))
+                && File.Exists(Path.Combine(dossierDir, "pack.md"))
+                && File.ReadAllText(Path.Combine(dossierDir, "task.md")).Contains("feature"));
+            var starReply = Path.Combine(root, "star-reply.md");
+            File.WriteAllText(starReply,
+                "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\n    public bool Pinned { get; set; }\n<<<REPLACE>>>\n    public bool Pinned { get; set; }\n    public bool Starred { get; set; }\n<<<END>>>\n");
+            Check("apply completes the task dossier",
+                Commands.Apply([root, "--response", starReply, "--yes", "--no-build",
+                    "--no-test", "--task", "Star comments", "--mode", "feature",
+                    "--task-dir", dossierPack.DossierId]) == 0
+                && File.Exists(Path.Combine(dossierDir, "reply.md"))
+                && File.ReadAllText(Path.Combine(dossierDir, "changes.md"))
+                    .Contains("Models/Comment.cs")
+                && File.Exists(Path.Combine(dossierDir, "result.md")));
+
+            var failReply = Path.Combine(root, "fail-reply.md");
+            File.WriteAllText(failReply,
+                "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\n    public bool Starred { get; set; }\n<<<REPLACE>>>\n    public bool Starred { get; set; }\n    public bool Flagged { get; set; }\n<<<END>>>\n");
+            var buildExit = Commands.Apply([root, "--response", failReply, "--yes",
+                "--build", "exit 1", "--no-test", "--task", "Flag comments"]);
+            Check("failed build is appended to the error log",
+                buildExit == 2
+                && File.ReadAllText(TaskDossier.ErrorsPath(root)).Contains("— build"));
+            var badReply = Path.Combine(root, "bad-reply.md");
+            File.WriteAllText(badReply,
+                "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\nnot present at all\n<<<REPLACE>>>\nx\n<<<END>>>\n");
+            Check("invalid patch is appended to the mistake log",
+                Throws(() => Commands.Apply([root, "--response", badReply,
+                    "--yes", "--no-build", "--no-test"]))
+                && File.ReadAllText(TaskDossier.ErrorsPath(root))
+                    .Contains("missing-search"));
+            var warnPackPath = Path.Combine(root, "warn-pack.md");
+            Commands.Pack([root, "--task", "Comment warnings",
+                "--files", "Models/Comment.cs", "--out", warnPackPath]);
+            Check("pack includes recent errors as do-not-repeat warnings",
+                File.ReadAllText(warnPackPath).Contains("اشتباه‌های قبلی را تکرار نکن")
+                && File.ReadAllText(warnPackPath).Contains("missing-search"));
+
+            var repoDir = Path.Combine(root, "gitrepo");
+            Directory.CreateDirectory(repoDir);
+            var gitInitExit = Util.RunShellCapture("git init -q", repoDir, out _);
+            File.WriteAllText(Path.Combine(repoDir, "new.txt"), "hello\n");
+            var gitResult = GitStatus.Check(repoDir);
+            Check("git-status lists changed files or degrades gracefully",
+                gitInitExit != 0
+                    ? gitResult.Message.Length > 0
+                    : gitResult.IsRepo && gitResult.Changed.Any(c => c.Contains("new.txt")));
+            Check("git endpoint refuses without token and answers with token",
+                UiPost("/api/git", UiBody(new { path = repoDir }), token: null).Status == 403
+                && UiPost("/api/git", UiBody(new { path = repoDir })).Status == 200
+                && Commands.GitStatusCommand([repoDir]) == 0);
+
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
                 && Util.EstimateTokens("") == 0);

@@ -211,7 +211,13 @@ public static class Ui
                     var outFile = Path.Combine(project, ".chatbridge", "ui-pack.md");
                     Directory.CreateDirectory(Path.GetDirectoryName(outFile)!);
                     var packArgs = new List<string> { project, "--task", task,
-                        "--budget", budget.ToString(), "--out", outFile };
+                        "--budget", budget.ToString(), "--out", outFile,
+                        "--mode", GetString(root, "mode") ?? "feature" };
+                    if (GetString(root, "errorText") is { Length: > 0 } errorText)
+                    {
+                        packArgs.Add("--error");
+                        packArgs.Add(errorText);
+                    }
                     if (selected.Count > 0)
                     {
                         packArgs.Add("--files");
@@ -225,17 +231,44 @@ public static class Ui
                         tokens = Util.EstimateTokens(pack),
                         budget,
                         skipped = result.Skipped,
+                        mode = result.Mode,
+                        dossierId = result.DossierId,
                         recent = RecentList(),
                     });
                 }
+                case "/api/split":
+                {
+                    var text = GetString(root, "text") ?? "";
+                    var chunk = GetInt(root, "chunk", 12000);
+                    return Ok(new { parts = MessageFlow.SplitPack(text, chunk) });
+                }
                 case "/api/preview":
                 {
-                    var plan = PlanFrom(project, root);
-                    return Ok(new
+                    var response = GetString(root, "response") ?? "";
+                    var check = MessageFlow.CheckReply(response);
+                    try
                     {
-                        changes = plan.Select(Describe).ToList(),
-                        previewHash = PreviewHash(project, GetString(root, "response") ?? "", plan),
-                    });
+                        var plan = PlanFrom(project, root);
+                        return Ok(new
+                        {
+                            changes = plan.Select(Describe).ToList(),
+                            previewHash = PreviewHash(project, response, plan),
+                            warnings = check.Warnings,
+                            continueMessage = check.ContinueMessage,
+                        });
+                    }
+                    catch (BridgeException) when (!check.IsComplete)
+                    {
+                        // Cut-off reply: show warnings + ready continue
+                        // message instead of a bare error.
+                        return Ok(new
+                        {
+                            changes = new List<object>(),
+                            previewHash = "",
+                            warnings = check.Warnings,
+                            continueMessage = check.ContinueMessage,
+                        });
+                    }
                 }
                 case "/api/apply":
                 {
@@ -259,25 +292,35 @@ public static class Ui
                     log.AppendLine($"Applied {plan.Count} change(s). Backup: {backup}");
                     var exit = 0;
                     string? failedCommand = null;
+                    var failedKind = "build";
                     var ranAny = false;
                     if (GetBool(root, "build") && config.Build is not null)
                     {
                         ranAny = true;
                         exit = RunCapture(config.Build, project, log);
-                        if (exit != 0) failedCommand = config.Build;
+                        if (exit != 0) { failedCommand = config.Build; failedKind = "build"; }
                     }
                     if (exit == 0 && GetBool(root, "test") && config.Test is not null)
                     {
                         ranAny = true;
                         exit = RunCapture(config.Test, project, log);
-                        if (exit != 0) failedCommand = config.Test;
+                        if (exit != 0) { failedCommand = config.Test; failedKind = "test"; }
                     }
                     log.AppendLine(exit == 0 ? "Done." : $"Command failed with exit code {exit}.");
-                    ProjectMemory.AppendHistory(project, GetString(root, "task"),
-                        plan.Select(x => x.RelativePath),
-                        exit != 0 ? $"ناموفق — Build/Test شکست خورد (exit {exit})"
+                    var mode = PackModes.Get(GetString(root, "mode"));
+                    var resultText = exit != 0
+                        ? $"ناموفق — Build/Test شکست خورد (exit {exit})"
                         : ranAny ? "موفق — Build/Test پاس شد"
-                        : "اعمال شد — بدون Build/Test");
+                        : "اعمال شد — بدون Build/Test";
+                    ProjectMemory.AppendHistory(project, GetString(root, "task"),
+                        plan.Select(x => x.RelativePath), resultText,
+                        $"{mode.Persian} ({mode.Id})");
+                    TaskDossier.Complete(project, GetString(root, "dossierId"),
+                        GetString(root, "response") ?? "", plan, resultText, backup);
+                    if (failedCommand is not null)
+                        TaskDossier.AppendError(project, failedKind,
+                            $"دستور: {failedCommand} (exit {exit})\n{Commands.FirstErrorLines(log.ToString())}",
+                            plan.Select(x => x.RelativePath));
                     var errorPack = failedCommand is null
                         ? null
                         : Commands.BuildErrorPack(failedCommand, exit, log.ToString(),
@@ -309,6 +352,24 @@ public static class Ui
                         recent = RecentList(),
                     });
                 }
+                case "/api/errors":
+                {
+                    return Ok(new
+                    {
+                        errors = TaskDossier.ReadRecentErrors(project, count: 10) ?? "",
+                    });
+                }
+                case "/api/git":
+                {
+                    var git = GitStatus.Check(project);
+                    return Ok(new
+                    {
+                        isRepo = git.IsRepo,
+                        message = git.Message,
+                        changed = git.Changed,
+                        stat = git.Stat,
+                    });
+                }
                 case "/api/restore":
                 {
                     Commands.Restore([project]);
@@ -328,10 +389,20 @@ public static class Ui
     {
         var response = GetString(root, "response")
             ?? throw new BridgeException("Chatbot reply text is required.");
-        var patches = Patcher.Parse(response);
-        if (patches.Count == 0)
-            throw new BridgeException("No patch blocks found in the reply.");
-        return Patcher.Plan(project, patches);
+        try
+        {
+            var patches = Patcher.Parse(response);
+            if (patches.Count == 0)
+                throw new BridgeException("No patch blocks found in the reply.");
+            return Patcher.Plan(project, patches);
+        }
+        catch (BridgeException ex)
+        {
+            // Rejected patches go to the mistake log so the next pack warns
+            // the chatbot not to repeat them.
+            TaskDossier.AppendError(project, TaskDossier.Categorize(ex.Message), ex.Message);
+            throw;
+        }
     }
 
     private static object Describe(PlannedChange change)
@@ -452,7 +523,7 @@ public static class Ui
           h1{font-size:24px} h1 span{color:var(--lime)} h2{font-size:17px;margin:0 0 12px}
           .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0}
           label{display:block;color:var(--muted);font-size:13px;margin:10px 0 6px}
-          input[type=text],input[type=number],textarea{width:100%;background:#081a2e;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:10px;font-family:inherit}
+          input[type=text],input[type=number],textarea,select{width:100%;background:#081a2e;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:10px;font-family:inherit}
           textarea{min-height:110px;direction:ltr;text-align:left;font-family:Consolas,monospace;font-size:12px}
           button{background:var(--lime);color:#10240a;border:0;border-radius:9px;padding:10px 18px;font-weight:bold;cursor:pointer;margin:8px 0 0 8px}
           button.secondary{background:var(--blue);color:white} button:disabled{opacity:.45;cursor:default}
@@ -482,6 +553,7 @@ public static class Ui
             <button id="tabbtn-pack" onclick="showTab('pack')">ساخت بسته</button>
             <button id="tabbtn-review" onclick="showTab('review')">بررسی تغییرات</button>
             <button id="tabbtn-memory" onclick="showTab('memory')">حافظه و ادامه</button>
+            <button id="tabbtn-git" onclick="showTab('git')">تغییرات Git</button>
           </nav>
 
           <section class="card panel active" id="panel-project">
@@ -501,8 +573,18 @@ public static class Ui
 
           <section class="card panel" id="panel-pack">
             <h2><span class="step">۲</span>ساخت بسته برای چت‌بات</h2>
+            <label>حالت بسته</label>
+            <select id="mode">
+              <option value="feature">توسعه قابلیت</option>
+              <option value="bugfix">رفع باگ</option>
+              <option value="review">بررسی کد</option>
+              <option value="refactor">بازسازی</option>
+              <option value="learn">آموزش</option>
+            </select>
             <label>کاری که می‌خواهی انجام شود (فارسی هم می‌شود؛ مثلاً «تأیید نظرات کاربران»)</label>
             <input type="text" id="task" placeholder="Add Approved flag to Comment model and admin approve action">
+            <label>متن خطا (برای حالت رفع باگ)</label>
+            <textarea id="errorText" style="min-height:60px" placeholder="متن خطای Build یا اجرا را اینجا پیست کن"></textarea>
             <div class="row">
               <div><label>بودجهٔ توکن</label><input type="number" id="budget" value="30000"></div>
             </div>
@@ -511,6 +593,12 @@ public static class Ui
             <p class="muted" id="packInfo"></p>
             <div class="muted" id="packSkipped"></div>
             <textarea id="packText" placeholder="بستهٔ Context اینجا می‌آید؛ کپی کن و در ChatGPT / Claude / Gemini پیست کن."></textarea>
+            <div class="row">
+              <div><label>اندازهٔ هر پیام (کاراکتر)</label><input type="number" id="chunk" value="12000"></div>
+            </div>
+            <button class="secondary" onclick="splitPack()">تقسیم به پیام‌ها</button>
+            <p class="muted">اگر بسته در یک پیام چت‌بات جا نمی‌شود، به پیام‌های شماره‌دار تقسیمش کن و به‌ترتیب بفرست؛ فقط بخش آخر پاسخ می‌خواهد.</p>
+            <div id="parts"></div>
           </section>
 
           <section class="card panel" id="panel-review">
@@ -518,6 +606,7 @@ public static class Ui
             <label>پاسخ کامل چت‌بات را اینجا پیست کن</label>
             <textarea id="reply" oninput="previewHash='';$('diff').innerHTML='';" placeholder="<<<FILE Models/Comment.cs>>> ..."></textarea>
             <button class="secondary" onclick="preview()">پیش‌نمایش تغییرات</button>
+            <div id="replyWarnings"></div>
             <div id="diff"></div>
             <h2 style="margin-top:18px"><span class="step">۴</span>اعمال</h2>
             <label><input type="checkbox" id="build" checked> بعد از اعمال Build بگیر</label>
@@ -540,12 +629,26 @@ public static class Ui
             <button class="secondary" onclick="copyContinue()">کپی بستهٔ ادامه</button>
             <p class="muted" id="continueInfo"></p>
             <textarea id="continueText" placeholder="بستهٔ ادامهٔ کار اینجا می‌آید؛ کپی کن و در چت‌بات جدید پیست کن."></textarea>
+            <label>خطاها و اشتباه‌های اخیر (در هر بسته به چت‌بات گفته می‌شود تا تکرارشان نکند)</label>
+            <button class="secondary" onclick="loadErrors()">نمایش خطاها و اشتباه‌های اخیر</button>
+            <pre id="errorsText" dir="rtl" style="text-align:right"></pre>
+          </section>
+          <section class="card panel" id="panel-git">
+            <h2>تغییرات Git</h2>
+            <p class="muted">فایل‌های تغییرکرده نسبت به آخرین Commit؛ فقط خواندنی است و هیچ Commit یا Push خودکاری انجام نمی‌شود.</p>
+            <button onclick="refreshGit()">به‌روزرسانی</button>
+            <p class="muted" id="gitInfo"></p>
+            <div id="gitChanged" dir="ltr" style="text-align:left"></div>
+            <pre id="gitStat"></pre>
           </section>
         </main>
         <script>
           let allFiles = [];
           let previewHash = '';
           let errorPack = '';
+          let dossierId = '';
+          let packParts = [];
+          let continueMessage = '';
           const TOKEN = '__TOKEN__';
           const $ = id => document.getElementById(id);
           async function api(url, data) {
@@ -556,7 +659,7 @@ public static class Ui
           }
           function showError(e){ $('status').textContent = 'خطا: ' + e.message; $('log').textContent = 'خطا: ' + e.message; }
           function showTab(name){
-            for (const t of ['project','pack','review','memory']) {
+            for (const t of ['project','pack','review','memory','git']) {
               $('panel-' + t).classList.toggle('active', t === name);
               $('tabbtn-' + t).classList.toggle('active', t === name);
             }
@@ -595,7 +698,8 @@ public static class Ui
           async function pack(){
             try{
               const files = [...document.querySelectorAll('#files input:checked')].map(x=>x.value);
-              const j = await api('/api/pack', {path:$('path').value, task:$('task').value, budget:+$('budget').value, files});
+              const j = await api('/api/pack', {path:$('path').value, task:$('task').value, budget:+$('budget').value, files, mode:$('mode').value, errorText:$('errorText').value});
+              dossierId = j.dossierId || '';
               $('packText').value = j.pack;
               $('packInfo').textContent = 'حدود ' + j.tokens.toLocaleString() + ' توکن از بودجهٔ ' + j.budget.toLocaleString() + '. کپی کن و در چت‌بات پیست کن.';
               $('packSkipped').innerHTML = (j.skipped && j.skipped.length)
@@ -603,6 +707,20 @@ public static class Ui
                 : '';
               renderRecent(j.recent);
             }catch(e){ showError(e); }
+          }
+          async function splitPack(){
+            try{
+              const j = await api('/api/split', {path:$('path').value, text:$('packText').value, chunk:+$('chunk').value});
+              packParts = j.parts;
+              $('parts').innerHTML = packParts.map((part, i) =>
+                '<div class="card"><label><input type="checkbox" id="sent-' + i + '"> بخش ' + (i+1) + ' از ' + packParts.length + ' ارسال شد</label>' +
+                '<button class="secondary" onclick="copyPart(' + i + ')">کپی بخش ' + (i+1) + '</button>' +
+                '<pre>' + escapeHtml(part) + '</pre></div>').join('');
+            }catch(e){ showError(e); }
+          }
+          async function copyPart(i){
+            await navigator.clipboard.writeText(packParts[i]);
+            $('packInfo').textContent = 'بخش ' + (i+1) + ' کپی شد؛ در چت‌بات پیست کن و تیک ارسالش را بزن.';
           }
           async function copyPack(){
             await navigator.clipboard.writeText($('packText').value);
@@ -612,6 +730,11 @@ public static class Ui
             try{
               const j = await api('/api/preview', {path:$('path').value, response:$('reply').value});
               previewHash = j.previewHash;
+              continueMessage = j.continueMessage || '';
+              $('replyWarnings').innerHTML = (j.warnings && j.warnings.length)
+                ? '<p class="del">' + j.warnings.map(escapeHtml).join('<br>') + '</p>' +
+                  '<button class="secondary" onclick="copyContinueMessage()">کپی پیام ادامه برای چت‌بات</button>'
+                : '';
               $('diff').innerHTML = j.changes.map(c =>
                 '<pre><b>' + c.kind + ' ' + c.path + '</b>\n' +
                 c.removed.map(l=>'<span class="del">- ' + escapeHtml(l) + '</span>').join('\n') +
@@ -627,7 +750,7 @@ public static class Ui
             if (!confirm('تغییرات پیش‌نمایش‌شده اعمال شود؟ از فایل‌های قبلی پشتیبان گرفته می‌شود.')) return;
             try{
               const j = await api('/api/apply', {path:$('path').value, response:$('reply').value,
-                confirm:true, previewHash, task:$('task').value, build:$('build').checked, test:$('test').checked});
+                confirm:true, previewHash, task:$('task').value, mode:$('mode').value, dossierId, build:$('build').checked, test:$('test').checked});
               $('log').textContent = j.log;
               errorPack = j.errorPack || '';
               $('copyError').style.display = errorPack ? '' : 'none';
@@ -656,6 +779,24 @@ public static class Ui
               $('continueText').value = j.pack;
               $('continueInfo').textContent = 'حدود ' + j.tokens.toLocaleString() + ' توکن. کپی کن و در چت‌بات جدید پیست کن تا از همان‌جا ادامه بدهد.';
               renderRecent(j.recent);
+            }catch(e){ showError(e); }
+          }
+          async function copyContinueMessage(){
+            await navigator.clipboard.writeText(continueMessage);
+            $('status').textContent = 'پیام ادامه کپی شد؛ در همان چت پیست کن تا پاسخ کامل شود.';
+          }
+          async function loadErrors(){
+            try{
+              const j = await api('/api/errors', {path:$('path').value});
+              $('errorsText').textContent = j.errors || 'هنوز خطا یا اشتباهی ثبت نشده است.';
+            }catch(e){ showError(e); }
+          }
+          async function refreshGit(){
+            try{
+              const j = await api('/api/git', {path:$('path').value});
+              $('gitInfo').textContent = j.message;
+              $('gitChanged').innerHTML = (j.changed || []).map(x => escapeHtml(x)).join('<br>');
+              $('gitStat').textContent = j.stat || '';
             }catch(e){ showError(e); }
           }
           async function copyContinue(){

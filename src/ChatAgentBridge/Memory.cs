@@ -161,12 +161,14 @@ public static class ProjectMemory
     /// <summary>Log one applied patch. Called for success and for
     /// build/test failure alike, so the next chatbot sees what happened.</summary>
     public static void AppendHistory(
-        string root, string? task, IEnumerable<string> changedFiles, string result)
+        string root, string? task, IEnumerable<string> changedFiles, string result,
+        string? mode = null)
     {
         EnsureTemplates(root);
         var entry =
             $"\n## {DateTime.Now:yyyy-MM-dd HH:mm} — {OneLine(result)}\n" +
             (string.IsNullOrWhiteSpace(task) ? "" : $"- کار: {OneLine(task)}\n") +
+            (string.IsNullOrWhiteSpace(mode) ? "" : $"- حالت: {OneLine(mode)}\n") +
             $"- فایل‌ها: {string.Join(", ", changedFiles)}\n" +
             $"- نتیجهٔ Build/Test: {OneLine(result)}\n";
         File.AppendAllText(HistoryPath(root), entry);
