@@ -37,6 +37,8 @@ public static class Program
                 "pack" => Commands.Pack(rest),
                 "apply" => Commands.Apply(rest),
                 "continue" => Commands.Continue(rest),
+                "checkpoint" => Commands.CheckpointCommand(rest),
+                "map" => Commands.MapCommand(rest),
                 "git-status" => Commands.GitStatusCommand(rest),
                 "restore" => Commands.Restore(rest),
                 "ui" => Ui.Run(rest),
@@ -61,13 +63,15 @@ public static class Program
     private static void PrintHelp()
     {
         Console.WriteLine("""
-            ChatAgentBridge 0.7 - work agent-style with a cheap web chatbot
+            ChatAgentBridge 0.8 - work agent-style with a cheap web chatbot
 
             Usage:
               chatbridge init    [projectPath]
               chatbridge scan    [projectPath] [--top 20]
               chatbridge pack    [projectPath] --task "what to do"
                                  [--mode feature|bugfix|review|refactor|learn]
+                                 [--profile generic|chatgpt|gemini|claude|deepseek]
+                                 [--format patch|fullfile|explain]
                                  [--error "error text"] [--split 12000]
                                  [--files a.cs,b.cshtml] [--include "Controllers/*.cs"]
                                  [--budget 30000] [--map-tokens 4000]
@@ -77,6 +81,8 @@ public static class Program
                                  [--mode feature] [--task-dir <dossier-id>]
                                  [--build "dotnet build"] [--test "dotnet test"]
               chatbridge continue [projectPath] [--out CONTINUE_PROJECT.md]
+              chatbridge checkpoint [projectPath] [--out checkpoint.md]
+              chatbridge map      [projectPath] [--out .chatbridge/codebase-map.md]
               chatbridge git-status [projectPath]
               chatbridge restore [projectPath] [--backup 20261229-113000]
               chatbridge ui      [projectPath] [--port 5317]
@@ -129,6 +135,7 @@ public sealed class BridgeConfig
 {
     public int Budget { get; set; } = 30000;
     public int MapTokens { get; set; } = 4000;
+    public string? Profile { get; set; }
     public string? Build { get; set; }
     public string? Test { get; set; }
     public List<string> Ignore { get; set; } = [];
@@ -147,6 +154,35 @@ public sealed class BridgeConfig
         catch (JsonException ex)
         {
             throw new BridgeException($".chatbridge/config.json is not valid JSON: {ex.Message}");
+        }
+    }
+
+    /// <summary>Remember the last chatbot profile used for this project.
+    /// Only writes when .chatbridge already exists (init ran); other
+    /// settings are preserved.</summary>
+    public static void SaveProfile(string root, string profileId)
+    {
+        var dir = Path.Combine(root, ".chatbridge");
+        if (!Directory.Exists(dir)) return;
+        try
+        {
+            var config = Load(root);
+            if (string.Equals(config.Profile, profileId, StringComparison.OrdinalIgnoreCase))
+                return;
+            config.Profile = profileId;
+            File.WriteAllText(Path.Combine(dir, "config.json"),
+                JsonSerializer.Serialize(config, new JsonSerializerOptions
+                {
+                    WriteIndented = true,
+                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                    DefaultIgnoreCondition =
+                        System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+                }) + "\n");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                        or BridgeException)
+        {
+            // Remembering the profile must never break the pack.
         }
     }
 }

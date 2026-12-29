@@ -111,6 +111,22 @@ public sealed class MainForm : Form
         }
 
         _webView.CoreWebView2.WebMessageReceived += OnWebMessage;
+        // External links (chatbot sites) open in the system browser,
+        // never inside the app window.
+        _webView.CoreWebView2.NewWindowRequested += (_, e) =>
+        {
+            e.Handled = true;
+            if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)
+                && uri.Scheme is "http" or "https")
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(uri.ToString())
+                        { UseShellExecute = true });
+                }
+                catch { /* no default browser: nothing to do */ }
+            }
+        };
         _webView.CoreWebView2.Navigate(_server.Url);
     }
 
@@ -249,7 +265,7 @@ public sealed class MainForm : Form
     // A real reply has a concrete path; the pack's own template says
     // <<<FILE relative/path/to/File.cs>>> and must not trigger this.
     private static readonly Regex PatchBlock = new(
-        @"<<<(FILE|CREATE)\s+(?!relative/path)[^>\s]+>>>",
+        @"<<<(FILE|CREATE|FULLFILE)\s+(?!relative/path)[^>\s]+>>>",
         RegexOptions.Compiled);
 
     private void CheckClipboard()

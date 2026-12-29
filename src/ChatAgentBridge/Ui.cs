@@ -225,6 +225,7 @@ public static class Ui
                             .Select(x => new { path = x.RelativePath, reason = x.Reason })
                             .ToList(),
                         recent = RecentList(),
+                        profile = config.Profile ?? "generic",
                     });
                 }
                 case "/api/pack":
@@ -237,7 +238,9 @@ public static class Ui
                     Directory.CreateDirectory(Path.GetDirectoryName(outFile)!);
                     var packArgs = new List<string> { project, "--task", task,
                         "--budget", budget.ToString(), "--out", outFile,
-                        "--mode", GetString(root, "mode") ?? "feature" };
+                        "--mode", GetString(root, "mode") ?? "feature",
+                        "--profile", GetString(root, "profile") ?? "generic",
+                        "--format", GetString(root, "format") ?? "patch" };
                     if (GetString(root, "errorText") is { Length: > 0 } errorText)
                     {
                         packArgs.Add("--error");
@@ -258,6 +261,11 @@ public static class Ui
                         skipped = result.Skipped,
                         mode = result.Mode,
                         dossierId = result.DossierId,
+                        profile = result.Profile,
+                        profileName = result.ProfileName,
+                        profileUrl = result.ProfileUrl,
+                        format = result.Format,
+                        suggestions = PromptRepair.Check(task),
                         recent = RecentList(),
                     });
                 }
@@ -342,20 +350,43 @@ public static class Ui
                         $"{mode.Persian} ({mode.Id})");
                     TaskDossier.Complete(project, GetString(root, "dossierId"),
                         GetString(root, "response") ?? "", plan, resultText, backup);
+                    string? errorPack = null;
+                    string? errorSummary = null;
+                    var attempts = 0;
                     if (failedCommand is not null)
+                    {
                         TaskDossier.AppendError(project, failedKind,
                             $"دستور: {failedCommand} (exit {exit})\n{Commands.FirstErrorLines(log.ToString())}",
                             plan.Select(x => x.RelativePath));
-                    var errorPack = failedCommand is null
-                        ? null
-                        : Commands.BuildErrorPack(failedCommand, exit, log.ToString(),
-                            plan.Select(x => x.RelativePath));
+                        var errors = ErrorParser.Parse(log.ToString());
+                        var comparison = ErrorTracker.RecordFailure(project, errors);
+                        attempts = TaskDossier.RecordAttempt(
+                            project, GetString(root, "dossierId"), success: false);
+                        errorSummary = comparison.SummaryFa()
+                            + (attempts >= 3
+                                ? "\n" + TaskDossier.TooManyAttemptsWarning : "");
+                        log.AppendLine("مقایسهٔ خطاها با تلاش قبلی: " + errorSummary);
+                        errorPack = Commands.BuildErrorPack(project, failedCommand,
+                            exit, log.ToString(), plan.Select(x => x.RelativePath),
+                            comparison, attempts);
+                        var dir = Path.Combine(project, ".chatbridge");
+                        Directory.CreateDirectory(dir);
+                        File.WriteAllText(Path.Combine(dir, "error-pack.md"), errorPack);
+                    }
+                    else if (ranAny)
+                    {
+                        ErrorTracker.RecordSuccess(project);
+                        TaskDossier.RecordAttempt(
+                            project, GetString(root, "dossierId"), success: true);
+                    }
                     return Ok(new
                     {
                         ok = exit == 0,
                         exitCode = exit,
                         log = log.ToString(),
                         errorPack,
+                        errorSummary,
+                        attempts,
                         recent = RecentList(),
                     });
                 }
@@ -393,6 +424,47 @@ public static class Ui
                         message = git.Message,
                         changed = git.Changed,
                         stat = git.Stat,
+                    });
+                }
+                case "/api/checkpoint":
+                {
+                    var pack = Checkpoint.Build(project);
+                    RecentProjects.Register(project);
+                    return Ok(new
+                    {
+                        pack,
+                        tokens = Util.EstimateTokens(pack),
+                        recent = RecentList(),
+                    });
+                }
+                case "/api/tasks":
+                {
+                    var tasks = TaskWorkspace.List(project)
+                        .Select(x => new
+                        {
+                            id = x.Id, date = x.Date, task = x.Task,
+                            mode = x.Mode, status = x.Status, attempts = x.Attempts,
+                        }).ToList();
+                    return Ok(new { tasks });
+                }
+                case "/api/task":
+                {
+                    var id = GetString(root, "id")
+                        ?? throw new BridgeException("شناسهٔ وظیفه لازم است.");
+                    return Ok(new { detail = TaskWorkspace.Detail(project, id) });
+                }
+                case "/api/map":
+                {
+                    var map = CodebaseMap.Build(project);
+                    var dir = Path.Combine(project, ".chatbridge");
+                    Directory.CreateDirectory(dir);
+                    File.WriteAllText(Path.Combine(dir, "codebase-map.md"), map);
+                    RecentProjects.Register(project);
+                    return Ok(new
+                    {
+                        map,
+                        tokens = Util.EstimateTokens(map),
+                        recent = RecentList(),
                     });
                 }
                 case "/api/restore":
@@ -583,6 +655,7 @@ public static class Ui
             <button id="tabbtn-pack" onclick="showTab('pack')">ساخت بسته</button>
             <button id="tabbtn-review" onclick="showTab('review')">بررسی تغییرات</button>
             <button id="tabbtn-memory" onclick="showTab('memory')">حافظه و ادامه</button>
+            <button id="tabbtn-tasks" onclick="showTab('tasks');loadTasks()">وظیفه‌ها</button>
             <button id="tabbtn-git" onclick="showTab('git')">تغییرات Git</button>
           </nav>
 
@@ -604,6 +677,22 @@ public static class Ui
 
           <section class="card panel" id="panel-pack">
             <h2><span class="step">۲</span>ساخت بسته برای چت‌بات</h2>
+            <div class="row">
+              <div><label>چت‌بات مقصد (پروفایل)</label>
+              <select id="profile" onchange="profileChanged()">
+                <option value="generic">عمومی</option>
+                <option value="chatgpt">ChatGPT</option>
+                <option value="gemini">Gemini</option>
+                <option value="claude">Claude</option>
+                <option value="deepseek">DeepSeek</option>
+              </select></div>
+              <div><label>قالب پاسخ</label>
+              <select id="format">
+                <option value="patch">Patch (فقط تغییرات)</option>
+                <option value="fullfile">فایل کامل</option>
+                <option value="explain">فقط توضیح</option>
+              </select></div>
+            </div>
             <label>حالت بسته</label>
             <select id="mode">
               <option value="feature">توسعه قابلیت</option>
@@ -621,6 +710,8 @@ public static class Ui
             </div>
             <button onclick="pack()">ساخت بسته</button>
             <button class="secondary" onclick="copyPack()">کپی بسته</button>
+            <button class="secondary" id="startChat" onclick="startWithChatbot()">شروع کار با چت‌بات</button>
+            <div class="muted" id="taskSuggestions"></div>
             <p class="muted" id="packInfo"></p>
             <div class="muted" id="packSkipped"></div>
             <textarea id="packText" placeholder="بستهٔ Context اینجا می‌آید؛ کپی کن و در ChatGPT / Claude / Gemini پیست کن."></textarea>
@@ -657,12 +748,31 @@ public static class Ui
             <p class="muted" id="decisionInfo"></p>
             <label>بستهٔ ادامهٔ کار: برای وقتی می‌خواهی با یک چت‌بات تازه ادامه بدهی</label>
             <button onclick="continuePack()">ساخت بستهٔ ادامهٔ کار</button>
+            <button class="secondary" onclick="checkpointPack()">Checkpoint و ادامه با چت‌بات دیگر</button>
+            <button class="secondary" onclick="codebaseMap()">نقشهٔ کدبیس</button>
             <button class="secondary" onclick="copyContinue()">کپی بستهٔ ادامه</button>
             <p class="muted" id="continueInfo"></p>
             <textarea id="continueText" placeholder="بستهٔ ادامهٔ کار اینجا می‌آید؛ کپی کن و در چت‌بات جدید پیست کن."></textarea>
             <label>خطاها و اشتباه‌های اخیر (در هر بسته به چت‌بات گفته می‌شود تا تکرارشان نکند)</label>
             <button class="secondary" onclick="loadErrors()">نمایش خطاها و اشتباه‌های اخیر</button>
             <pre id="errorsText" dir="rtl" style="text-align:right"></pre>
+          </section>
+          <section class="card panel" id="panel-tasks">
+            <h2>وظیفه‌ها</h2>
+            <p class="muted">پروندهٔ هر کار: چه خواسته شد، چه پاسخی آمد، چه تغییری اعمال شد و نتیجه چه بود. حافظهٔ مکالمه اینجاست، نه در تاریخچهٔ چت‌بات.</p>
+            <div class="row">
+              <div><label>فیلتر وضعیت</label>
+              <select id="taskFilter" onchange="renderTasks()">
+                <option value="">همه</option>
+                <option value="موفق">موفق</option>
+                <option value="ناموفق">ناموفق</option>
+                <option value="در انتظار پاسخ/اعمال">در انتظار پاسخ/اعمال</option>
+                <option value="اعمال شد">اعمال شد</option>
+              </select></div>
+            </div>
+            <button onclick="loadTasks()">به‌روزرسانی</button>
+            <div id="taskList"></div>
+            <pre id="taskDetail" dir="rtl" style="text-align:right"></pre>
           </section>
           <section class="card panel" id="panel-git">
             <h2>تغییرات Git</h2>
@@ -690,7 +800,7 @@ public static class Ui
           }
           function showError(e){ $('status').textContent = 'خطا: ' + e.message; $('log').textContent = 'خطا: ' + e.message; }
           function showTab(name){
-            for (const t of ['project','pack','review','memory','git']) {
+            for (const t of ['project','pack','review','memory','tasks','git']) {
               $('panel-' + t).classList.toggle('active', t === name);
               $('tabbtn-' + t).classList.toggle('active', t === name);
             }
@@ -716,6 +826,7 @@ public static class Ui
                 ? 'ردشده‌ها:<br>' + j.skipped.map(x => escapeHtml(x.path) + ' — ' + escapeHtml(x.reason)).join('<br>')
                 : '';
               renderFiles(); renderRecent(j.recent);
+              if (j.profile) { $('profile').value = j.profile; profileChanged(false); }
             }catch(e){ showError(e); }
           }
           function renderFiles(){
@@ -729,7 +840,11 @@ public static class Ui
           async function pack(){
             try{
               const files = [...document.querySelectorAll('#files input:checked')].map(x=>x.value);
-              const j = await api('/api/pack', {path:$('path').value, task:$('task').value, budget:+$('budget').value, files, mode:$('mode').value, errorText:$('errorText').value});
+              const j = await api('/api/pack', {path:$('path').value, task:$('task').value, budget:+$('budget').value, files, mode:$('mode').value, errorText:$('errorText').value, profile:$('profile').value, format:$('format').value});
+              lastProfileUrl = j.profileUrl || '';
+              $('taskSuggestions').innerHTML = (j.suggestions && j.suggestions.length)
+                ? 'پیشنهاد بهترشدن درخواست:<br>' + j.suggestions.map(escapeHtml).join('<br>')
+                : '';
               dossierId = j.dossierId || '';
               $('packText').value = j.pack;
               $('packInfo').textContent = 'حدود ' + j.tokens.toLocaleString() + ' توکن از بودجهٔ ' + j.budget.toLocaleString() + '. کپی کن و در چت‌بات پیست کن.';
@@ -747,6 +862,69 @@ public static class Ui
                 '<div class="card"><label><input type="checkbox" id="sent-' + i + '"> بخش ' + (i+1) + ' از ' + packParts.length + ' ارسال شد</label>' +
                 '<button class="secondary" onclick="copyPart(' + i + ')">کپی بخش ' + (i+1) + '</button>' +
                 '<pre>' + escapeHtml(part) + '</pre></div>').join('');
+            }catch(e){ showError(e); }
+          }
+          let lastProfileUrl = '';
+          let allTasks = [];
+          const PROFILES = {
+            generic:{name:'عمومی',url:'',budget:30000,chunk:12000},
+            chatgpt:{name:'ChatGPT',url:'https://chatgpt.com',budget:30000,chunk:12000},
+            gemini:{name:'Gemini',url:'https://gemini.google.com',budget:40000,chunk:16000},
+            claude:{name:'Claude',url:'https://claude.ai',budget:30000,chunk:12000},
+            deepseek:{name:'DeepSeek',url:'https://chat.deepseek.com',budget:20000,chunk:8000}
+          };
+          function profileChanged(applyDefaults = true){
+            const p = PROFILES[$('profile').value] || PROFILES.generic;
+            if (applyDefaults) { $('budget').value = p.budget; $('chunk').value = p.chunk; }
+            $('startChat').textContent = p.url ? 'شروع کار با ' + p.name : 'ساخت و کپی بسته';
+          }
+          async function startWithChatbot(){
+            await pack();
+            if (!$('packText').value) return;
+            await navigator.clipboard.writeText($('packText').value);
+            const p = PROFILES[$('profile').value] || PROFILES.generic;
+            const url = lastProfileUrl || p.url;
+            $('packInfo').textContent = 'بسته کپی شد.' + (url ? ' صفحهٔ ' + p.name + ' باز شد؛ فقط پیست کن و بفرست.' : ' در چت‌بات پیست کن.');
+            if (url) window.open(url, '_blank');
+          }
+          async function checkpointPack(){
+            try{
+              const j = await api('/api/checkpoint', {path:$('path').value});
+              $('continueText').value = j.pack;
+              $('continueInfo').textContent = 'Checkpoint آماده است (حدود ' + j.tokens.toLocaleString() + ' توکن): وضعیت وظیفه، انجام‌شده/نشده، مشکلات و قدم بعدی. کپی کن و در چت‌بات دیگر پیست کن.';
+              renderRecent(j.recent);
+            }catch(e){ showError(e); }
+          }
+          async function codebaseMap(){
+            try{
+              const j = await api('/api/map', {path:$('path').value});
+              $('continueText').value = j.map;
+              $('continueInfo').textContent = 'نقشهٔ کدبیس در .chatbridge/codebase-map.md ذخیره شد (حدود ' + j.tokens.toLocaleString() + ' توکن).';
+              renderRecent(j.recent);
+            }catch(e){ showError(e); }
+          }
+          async function loadTasks(){
+            try{
+              const j = await api('/api/tasks', {path:$('path').value});
+              allTasks = j.tasks || [];
+              renderTasks();
+            }catch(e){ showError(e); }
+          }
+          function renderTasks(){
+            const filter = $('taskFilter').value;
+            const rows = allTasks.filter(x => !filter || x.status === filter);
+            $('taskList').innerHTML = rows.length
+              ? rows.map(x => '<div class="card"><b>' + escapeHtml(x.task || x.id) + '</b><br>' +
+                  '<span class="muted">' + escapeHtml(x.date) + ' — ' + escapeHtml(x.mode) +
+                  ' — وضعیت: ' + escapeHtml(x.status) +
+                  (x.attempts ? ' — تلاش ناموفق: ' + x.attempts : '') + '</span><br>' +
+                  '<button class="secondary" onclick="showTask(this)" data-id="' + escapeHtml(x.id) + '">مشاهده پرونده</button></div>').join('')
+              : '<p class="muted">وظیفه‌ای با این وضعیت نیست. با ساخت اولین بسته، پرونده‌اش اینجا می‌آید.</p>';
+          }
+          async function showTask(btn){
+            try{
+              const j = await api('/api/task', {path:$('path').value, id:btn.dataset.id});
+              $('taskDetail').textContent = j.detail;
             }catch(e){ showError(e); }
           }
           async function copyPart(i){

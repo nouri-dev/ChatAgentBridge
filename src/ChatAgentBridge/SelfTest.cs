@@ -444,6 +444,159 @@ public static class SelfTest
                 && UiPost("/api/git", UiBody(new { path = repoDir })).Status == 200
                 && Commands.GitStatusCommand([repoDir]) == 0);
 
+            // ---- v0.8 checks ------------------------------------------------
+            var deepseekPack = Commands.PackCore([root, "--task",
+                "Comment moderation must work and tests must pass",
+                "--files", "Models/Comment.cs", "--profile", "deepseek",
+                "--out", Path.Combine(root, "deepseek-pack.md")]);
+            var claudePackPath = Path.Combine(root, "claude-pack.md");
+            Commands.Pack([root, "--task",
+                "Comment moderation must work and tests must pass",
+                "--files", "Models/Comment.cs", "--profile", "claude",
+                "--format", "fullfile", "--out", claudePackPath]);
+            var claudePack = File.ReadAllText(claudePackPath);
+            Check("chatbot profile sets budget, pack lines and is remembered",
+                deepseekPack.Budget == 20000
+                && deepseekPack.ProfileUrl == "https://chat.deepseek.com"
+                && claudePack.Contains("Chatbot profile: Claude (claude)")
+                && claudePack.Contains("multi-file")
+                && File.ReadAllText(Path.Combine(root, ".chatbridge", "config.json"))
+                    .Contains("\"claude\""));
+            Check("fullfile format instructions are in the pack",
+                claudePack.Contains("Output format: FULL FILE")
+                && claudePack.Contains("<<<FULLFILE relative/path/to/File.cs>>>")
+                && claudePack.Contains("Never write placeholders"));
+
+            var parsed = ErrorParser.Parse(
+                "C:\\proj\\Controllers\\ArticlesController.cs(45,13): error CS1061: 'Article' does not contain 'Slug' [proj.csproj]\n" +
+                "C:\\proj\\Controllers\\ArticlesController.cs(45,13): error CS1061: 'Article' does not contain 'Slug' [proj.csproj]\n" +
+                "src/app.ts(12,5): error TS2304: Cannot find name 'foo'.\n" +
+                "Traceback (most recent call last):\n" +
+                "  File \"main.py\", line 3, in <module>\n" +
+                "  File \"app.py\", line 10, in run\n" +
+                "ValueError: bad input\n");
+            Check("error parser handles CS, tsc, python and dedupes",
+                parsed.Count == 3
+                && parsed.Any(e => e.Code == "CS1061" && e.Line == 45 && e.Column == 13)
+                && parsed.Any(e => e.Code == "TS2304" && e.File == "src/app.ts")
+                && parsed.Any(e => e.Code == "ValueError" && e.File == "app.py" && e.Line == 10));
+
+            var errA = new BuildError("CS9001", "Models/Comment.cs", 5, 1, "alpha broken");
+            var errB = new BuildError("CS9002", "Models/Comment.cs", 6, 1, "beta broken");
+            var errC = new BuildError("CS9003", "Models/Comment.cs", 7, 1, "gamma broken");
+            ErrorTracker.RecordFailure(root, [errA, errB]);
+            var secondTry = ErrorTracker.RecordFailure(root, [errB]);
+            var thirdTry = ErrorTracker.RecordFailure(root, [errA, errB, errC]);
+            Check("error comparison reports new, fixed, still-present, regressed",
+                secondTry.Fixed.Count == 1 && secondTry.StillPresent.Count == 1
+                && thirdTry.Regressed.Count == 1
+                && thirdTry.New.Count == 1
+                && thirdTry.StillPresent.Count == 1
+                && File.Exists(ErrorTracker.StatePath(root)));
+            ErrorTracker.RecordSuccess(root);
+            Check("error tracker clears current errors on success",
+                ErrorTracker.LastErrors(root).Count == 0);
+
+            var errorPackV2 = Commands.BuildErrorPack(root, "dotnet build", 1,
+                "Models/Comment.cs(5,1): error CS9001: alpha broken\n",
+                ["Models/Comment.cs"], thirdTry, attempts: 3);
+            Check("error pack v2 is structured with file content and comparison",
+                errorPackV2.Contains("TASK: Fix build/test errors")
+                && errorPackV2.Contains("1. CS9001")
+                && errorPackV2.Contains("class Comment")
+                && errorPackV2.Contains("Regressed")
+                && errorPackV2.Contains("مدل را عوض کنی"));
+
+            var checkpointPack = Commands.PackCore([root, "--task",
+                "Checkpoint demo task must be visible",
+                "--files", "Models/Comment.cs",
+                "--out", Path.Combine(root, "checkpoint-pack.md")]);
+            var checkpoint = Checkpoint.Build(root);
+            var checkpointPath = Path.Combine(root, "checkpoint.md");
+            Check("checkpoint handoff has task, problems, rules, next step",
+                checkpoint.Contains("Checkpoint demo task")
+                && checkpoint.Contains("مشکلات فعلی")
+                && checkpoint.Contains("قوانین")
+                && checkpoint.Contains("قدم بعدی")
+                && Commands.CheckpointCommand([root, "--out", checkpointPath]) == 0
+                && File.Exists(checkpointPath));
+
+            var attempts = 0;
+            for (var i = 0; i < 3; i++)
+                attempts = TaskDossier.RecordAttempt(
+                    root, checkpointPack.DossierId, success: false);
+            Check("failed attempts are counted per dossier with switch warning",
+                attempts == 3
+                && TaskDossier.TooManyAttemptsWarning.Contains("مدل را عوض کنی"));
+
+            File.WriteAllText(Path.Combine(root, "Models", "Full.cs"),
+                "class Full { int Old; }\n");
+            var fullReply =
+                "<<<FULLFILE Models/Full.cs>>>\nclass Full\n{\n    int New;\n}\n<<<END>>>\n";
+            var fullPreview = UiPost("/api/preview",
+                UiBody(new { path = root, response = fullReply }));
+            var fullReplyPath = Path.Combine(root, "full-reply.md");
+            File.WriteAllText(fullReplyPath, fullReply);
+            Check("FULLFILE preview and apply replace the whole file",
+                fullPreview.Status == 200
+                && fullPreview.Payload.Contains("Models/Full.cs")
+                && MessageFlow.CheckReply(fullReply).IsComplete
+                && Commands.Apply([root, "--response", fullReplyPath, "--yes",
+                    "--no-build", "--no-test"]) == 0
+                && File.ReadAllText(Path.Combine(root, "Models", "Full.cs"))
+                    .Contains("int New;")
+                && !File.ReadAllText(Path.Combine(root, "Models", "Full.cs"))
+                    .Contains("int Old;"));
+            Check("restore undoes a FULLFILE replacement",
+                Commands.Restore([root]) == 0
+                && File.ReadAllText(Path.Combine(root, "Models", "Full.cs"))
+                    .Contains("int Old;"));
+
+            var lazyCheck = MessageFlow.CheckReply(
+                "<<<FULLFILE Models/Full.cs>>>\nclass Full {\n...\n}\n" +
+                "// بقیه کد بدون تغییر باقی می‌ماند\n<<<END>>>\n");
+            Check("lazy reply with placeholders is detected as incomplete",
+                !lazyCheck.IsComplete
+                && lazyCheck.Warnings.Any(w => w.Contains("تنبل"))
+                && (lazyCheck.ContinueMessage ?? "").Contains("FULLFILE"));
+
+            var tasksApi = UiPost("/api/tasks", UiBody(new { path = root }));
+            var taskApi = UiPost("/api/task",
+                UiBody(new { path = root, id = checkpointPack.DossierId }));
+            Check("tasks API lists dossiers and shows one in detail",
+                tasksApi.Status == 200
+                && tasksApi.Payload.Contains(checkpointPack.DossierId)
+                && taskApi.Status == 200
+                && taskApi.Payload.Contains("Checkpoint demo task")
+                && UiPost("/api/tasks", UiBody(new { path = root }),
+                    token: null).Status == 403);
+
+            File.WriteAllText(Path.Combine(root, "Models", "Dup2.cs"),
+                "// TODO merge with Dup\nclass A { int Z; }\n");
+            var mapPath = Path.Combine(root, "codebase-map.md");
+            Check("codebase map export has types, DbSets, duplicates, TODOs",
+                Commands.MapCommand([root, "--out", mapPath]) == 0
+                && File.ReadAllText(mapPath).Contains("## Types (C#)")
+                && File.ReadAllText(mapPath).Contains("DbSet<Comment>")
+                && File.ReadAllText(mapPath).Contains("Duplicate type names")
+                && File.ReadAllText(mapPath).Contains("TODO merge with Dup")
+                && !File.ReadAllText(mapPath).Contains("hunter2secret"));
+
+            Check("prompt repair flags vague tasks and accepts clear ones",
+                PromptRepair.Check("fix").Count >= 2
+                && PromptRepair.Check(
+                    "در صفحهٔ مقاله‌ها دکمهٔ تأیید نظر برای مدیر باید کار کند و تست‌ها پاس شوند")
+                    .Count == 0);
+
+            var v8Page = Ui.Handle("GET", "/?token=" + uiToken, "", root, uiToken,
+                host: "127.0.0.1:5317");
+            Check("ui page has chatbot profile, start button and tasks tab",
+                v8Page.Status == 200
+                && v8Page.Payload.Contains("چت‌بات مقصد")
+                && v8Page.Payload.Contains("شروع کار با")
+                && v8Page.Payload.Contains("وظیفه‌ها")
+                && v8Page.Payload.Contains("Checkpoint و ادامه با چت‌بات دیگر"));
+
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
                 && Util.EstimateTokens("") == 0);

@@ -33,6 +33,20 @@ full file content
 
 The target must not already exist.
 
+## Replace a whole file (fallback)
+
+```text
+<<<FULLFILE relative/path/to/File.cs>>>
+complete file content, every line
+<<<END>>>
+```
+
+Used when patch blocks keep failing. The content must be the complete
+file: placeholders such as `...`, "rest unchanged" or
+«بقیه کد بدون تغییر» are detected as an incomplete ("lazy") reply and
+refused, with a ready message asking for the full file. All other safety
+rules (relative path, no secrets, backup, preview) apply as usual.
+
 ## Safety
 
 - A timestamped backup of every touched file is written to

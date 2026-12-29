@@ -105,7 +105,17 @@ public static class MessageFlow
     }
 
     private static readonly Regex BlockStart = new(
-        @"<<<(FILE|CREATE)\s+([^>\r\n]+)>>>", RegexOptions.Compiled);
+        @"<<<(FILE|CREATE|FULLFILE)\s+([^>\r\n]+)>>>", RegexOptions.Compiled);
+
+    // "Lazy" replies: the chatbot skipped part of the file instead of
+    // sending it whole. Applying those would silently lose code.
+    private static readonly Regex LazyReply = new(
+        @"بقیه[ٔ ]*(کد|فایل)?[^\n]{0,20}بدون تغییر|بدون تغییر باقی|rest (of the (code|file) )?(remains |stays )?unchanged|unchanged rest|existing code (remains|unchanged)|\.\.\.\s*(rest|remaining|بقیه)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex PlaceholderLine = new(
+        @"^\s*(//|#|/\*|<!--)?\s*(\.\.\.|…)\s*(\*/|-->)?\s*$",
+        RegexOptions.Compiled | RegexOptions.Multiline);
 
     /// <summary>Detect a reply cut off mid-patch: unclosed block, FILE block
     /// without SEARCH/REPLACE, or no patch blocks at all.</summary>
@@ -132,6 +142,17 @@ public static class MessageFlow
                          && (!body.Contains("<<<SEARCH>>>") || !body.Contains("<<<REPLACE>>>")))
                     warnings.Add($"بلوک {path} بخش SEARCH یا REPLACE ندارد؛ پاسخ ناقص است.");
             }
+            // Lazy placeholders inside a block mean missing code.
+            var lazy = LazyReply.IsMatch(text)
+                || starts.Cast<Match>().Any(s =>
+                {
+                    var from = s.Index + s.Length;
+                    var end = text.IndexOf("<<<END>>>", from, StringComparison.Ordinal);
+                    var body = end > from ? text[from..end] : "";
+                    return PlaceholderLine.IsMatch(body);
+                });
+            if (lazy)
+                warnings.Add("پاسخ تنبل است: چت‌بات بخشی از کد را با «بقیه بدون تغییر» یا «...» رد کرده؛ فایل کامل لازم است.");
             var lastStart = starts[^1].Index;
             var lastEnd = text.LastIndexOf("<<<END>>>", StringComparison.Ordinal);
             if (lastEnd < lastStart && warnings.Count == 0)
@@ -141,7 +162,12 @@ public static class MessageFlow
         if (warnings.Count == 0) return new ReplyCheck(warnings, null);
         var tail = text.TrimEnd();
         if (tail.Length > 200) tail = tail[^200..];
-        var continueMessage =
+        var lazyMessage = warnings.Any(w => w.Contains("تنبل"))
+            ? "پاسخت ناقص است: بخشی از کد را با «بقیه بدون تغییر» یا «...» رد کرده‌ای. " +
+              "هر فایل تغییرکرده را کامل و خط‌به‌خط با قالب <<<FULLFILE relative/path>>> ... <<<END>>> بفرست؛ " +
+              "هیچ بخشی را حذف نکن و هیچ placeholder نگذار."
+            : null;
+        var continueMessage = lazyMessage ??
             "پاسخت ناقص قطع شد. از دقیقاً همان‌جایی که قطع شد ادامه بده و بقیهٔ " +
             "بلوک‌های Patch را با همان قالب <<<FILE ...>>> / <<<SEARCH>>> / " +
             "<<<REPLACE>>> / <<<END>>> کامل کن؛ بخش‌های قبلی را تکرار نکن.\n" +
@@ -173,7 +199,8 @@ public static class TaskDossier
     /// (folder name) so apply can complete the same dossier.</summary>
     public static string Create(
         string root, string task, PackModes.Mode mode,
-        IEnumerable<string> selectedFiles, int budget, string pack)
+        IEnumerable<string> selectedFiles, int budget, string pack,
+        string? profile = null, string? format = null)
     {
         var slug = Slug(task);
         var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
@@ -188,6 +215,8 @@ public static class TaskDossier
         File.WriteAllText(Path.Combine(dir, "task.md"),
             $"# کار\n\n{task}\n\n" +
             $"- حالت: {mode.Persian} ({mode.Id})\n" +
+            (profile is null ? "" : $"- چت‌بات: {profile}\n") +
+            (format is null ? "" : $"- قالب خروجی: {format}\n") +
             $"- بودجهٔ توکن: {budget:N0}\n" +
             $"- تاریخ: {DateTime.Now:yyyy-MM-dd HH:mm}\n" +
             $"- فایل‌های انتخاب‌شده:\n" +
@@ -232,6 +261,35 @@ public static class TaskDossier
             $"# نتیجه\n\n- {result}\n- تاریخ: {DateTime.Now:yyyy-MM-dd HH:mm}\n" +
             (backup is null ? "" : $"- پشتیبان: {backup}\n"));
     }
+
+    /// <summary>Record one apply attempt in the dossier; returns the
+    /// number of failed attempts so far (for the "switch model or split
+    /// the task" warning after repeated failures).</summary>
+    public static int RecordAttempt(string root, string? idOrPath, bool success)
+    {
+        var dir = ResolveDir(root, idOrPath);
+        if (dir is null) return 0;
+        try
+        {
+            File.AppendAllText(Path.Combine(dir, "attempts.md"),
+                $"- {DateTime.Now:yyyy-MM-dd HH:mm} — {(success ? "موفق" : "ناموفق")}\n");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Attempt log must never break apply.
+        }
+        return AttemptCount(dir);
+    }
+
+    public static int AttemptCount(string dossierDir)
+    {
+        var path = Path.Combine(dossierDir, "attempts.md");
+        if (!File.Exists(path)) return 0;
+        return File.ReadAllLines(path).Count(l => l.Contains("ناموفق"));
+    }
+
+    public const string TooManyAttemptsWarning =
+        "سه تلاش ناموفق برای این وظیفه ثبت شده؛ بهتر است مدل را عوض کنی یا وظیفه را کوچک‌تر کنی.";
 
     /// <summary>Append one failure/mistake. Category is a short machine tag
     /// (build, test, duplicate-create, ambiguous-search, missing-search,

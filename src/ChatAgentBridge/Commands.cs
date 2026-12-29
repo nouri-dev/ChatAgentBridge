@@ -106,7 +106,9 @@ public static class Commands
     // ---------------------------------------------------------------- pack
     public sealed record PackResult(
         string OutPath, int Tokens, int Budget, List<string> Skipped,
-        string Mode = "feature", string DossierId = "");
+        string Mode = "feature", string DossierId = "",
+        string Profile = "generic", string ProfileName = "عمومی",
+        string ProfileUrl = "", string Format = "patch");
 
     public static int Pack(string[] args)
     {
@@ -121,8 +123,15 @@ public static class Commands
         var config = BridgeConfig.Load(root);
         var task = a.Get("task") ?? throw new BridgeException("--task \"...\" is required");
         var mode = PackModes.Get(a.Get("mode"));
+        var profile = ChatbotProfiles.Get(a.Get("profile") ?? config.Profile);
+        var format = OutputFormats.Get(a.Get("format"));
         var errorText = a.Get("error");
-        var budget = a.GetInt("budget", config.Budget);
+        // Explicit --profile brings its free-tier budget; --budget wins.
+        var budget = a.Get("budget") is not null
+            ? a.GetInt("budget", config.Budget)
+            : a.Get("profile") is not null ? profile.Budget : config.Budget;
+        foreach (var suggestion in PromptRepair.Check(task))
+            Console.WriteLine($"پیشنهاد بهترشدن درخواست: {suggestion}");
         var mapBudget = a.GetInt("map-tokens", config.MapTokens);
         var outPath = a.Get("out") ?? Path.Combine(root, "context-pack.md");
 
@@ -234,6 +243,12 @@ public static class Commands
         sb.AppendLine();
         sb.AppendLine($"## Mode: {mode.Persian} ({mode.Id})");
         sb.AppendLine(mode.Instructions);
+        sb.AppendLine();
+        sb.AppendLine($"## Chatbot profile: {profile.Name} ({profile.Id})");
+        sb.AppendLine(profile.Instructions);
+        sb.AppendLine();
+        sb.AppendLine($"## Output format: {format.Id}");
+        sb.AppendLine(format.Instructions);
         sb.AppendLine();
         if (!string.IsNullOrWhiteSpace(errorText))
         {
@@ -356,7 +371,9 @@ public static class Commands
 
         // Task dossier: task + pack now, reply + result on apply.
         var dossierId = TaskDossier.Create(
-            root, task, mode, fullFiles.Select(f => f.RelativePath), budget, pack);
+            root, task, mode, fullFiles.Select(f => f.RelativePath), budget, pack,
+            profile.Name, format.Id);
+        BridgeConfig.SaveProfile(root, profile.Id);
         Console.WriteLine($"Task dossier: .chatbridge/tasks/{dossierId}");
 
         if (a.Get("split") is not null)
@@ -373,7 +390,8 @@ public static class Commands
 
         Console.WriteLine("Paste the pack into your web chatbot, save its reply, then: chatbridge apply . --response reply.md");
         RecentProjects.Register(root);
-        return new PackResult(outPath, tokens, budget, skippedReport, mode.Id, dossierId);
+        return new PackResult(outPath, tokens, budget, skippedReport, mode.Id, dossierId,
+            profile.Id, profile.Name, profile.Url, format.Id);
     }
 
     // Persian concept -> English identifier usually used in code.
@@ -582,6 +600,24 @@ public static class Commands
             TaskDossier.Complete(root, dossierId, responseText, plan, result, backup);
         }
 
+        // Structured debug loop: parse, compare with the previous failure,
+        // count attempts. Never loops by itself; the user approves each fix.
+        string FailurePack(string command, int exit, string log)
+        {
+            var errors = ErrorParser.Parse(log);
+            var comparison = ErrorTracker.RecordFailure(root, errors);
+            var attempts = TaskDossier.RecordAttempt(root, dossierId, success: false);
+            Console.Error.WriteLine($"مقایسهٔ خطاها با تلاش قبلی: {comparison.SummaryFa()}");
+            if (attempts >= 3)
+                Console.Error.WriteLine(TaskDossier.TooManyAttemptsWarning);
+            var dir = Path.Combine(root, ".chatbridge");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "error-pack.md");
+            File.WriteAllText(path, BuildErrorPack(root, command, exit, log,
+                plan.Select(x => x.RelativePath), comparison, attempts));
+            return path;
+        }
+
         if (build is not null)
         {
             var exit = Util.RunShellCapture(build, root, out var buildLog);
@@ -591,7 +627,7 @@ public static class Commands
                 TaskDossier.AppendError(root, "build",
                     $"دستور: {build} (exit {exit})\n{FirstErrorLines(buildLog)}",
                     plan.Select(p => p.RelativePath));
-                var errorPack = WriteErrorPack(root, build, exit, buildLog, plan);
+                var errorPack = FailurePack(build, exit, buildLog);
                 Console.Error.WriteLine($"BUILD FAILED. Error pack written: {errorPack}");
                 Console.Error.WriteLine("Paste it into the chatbot for a fixing patch, or restore the backup.");
                 return 2;
@@ -606,7 +642,7 @@ public static class Commands
                 TaskDossier.AppendError(root, "test",
                     $"دستور: {test} (exit {exit})\n{FirstErrorLines(testLog)}",
                     plan.Select(p => p.RelativePath));
-                var errorPack = WriteErrorPack(root, test, exit, testLog, plan);
+                var errorPack = FailurePack(test, exit, testLog);
                 Console.Error.WriteLine($"TESTS FAILED. Error pack written: {errorPack}");
                 Console.Error.WriteLine("Paste it into the chatbot for a fixing patch, or restore the backup.");
                 return 3;
@@ -615,6 +651,8 @@ public static class Commands
         if (build is not null || test is not null)
         {
             Console.WriteLine("Build/test passed.");
+            ErrorTracker.RecordSuccess(root);
+            TaskDossier.RecordAttempt(root, dossierId, success: true);
             LogHistory("موفق — Build/Test پاس شد");
         }
         else
@@ -651,40 +689,177 @@ public static class Commands
         return 0;
     }
 
-    /// <summary>Ready-to-paste failure report for the chatbot.</summary>
+    /// <summary>Ready-to-paste failure report (no project access).</summary>
     public static string BuildErrorPack(
-        string command, int exitCode, string log, IEnumerable<string> changedFiles)
+        string command, int exitCode, string log, IEnumerable<string> changedFiles) =>
+        BuildErrorPack(null, command, exitCode, log, changedFiles, null, 0);
+
+    /// <summary>Error pack v2: structured deduplicated errors, comparison
+    /// with the previous attempt, full content of the error files (bounded,
+    /// secret-safe) and their relation hints. Fix ONLY these errors.</summary>
+    public static string BuildErrorPack(
+        string? root, string command, int exitCode, string log,
+        IEnumerable<string> changedFiles, ErrorComparison? comparison, int attempts)
     {
+        var changed = changedFiles.ToList();
+        var errors = ErrorParser.Parse(log);
+        var sb = new StringBuilder();
+        sb.AppendLine("# TASK: Fix build/test errors");
+        sb.AppendLine();
+        sb.AppendLine($"Command: {command}");
+        sb.AppendLine($"Exit code: {exitCode}");
+        sb.AppendLine($"Changed files in the failed patch: {string.Join(", ", changed)}");
+        if (attempts > 0) sb.AppendLine($"Failed attempts for this task so far: {attempts}");
+        sb.AppendLine();
+        sb.AppendLine("""
+            Fix ONLY the errors listed below, with the smallest possible
+            change. Check existing types and method signatures before using
+            them; do not recreate existing classes. Reply with ONLY patch
+            blocks in the same <<<FILE ...>>> / <<<SEARCH>>> / <<<REPLACE>>>
+            / <<<END>>> format as before. Do not invent files or APIs; if
+            you need a file you cannot see, name it and stop.
+            """);
+        sb.AppendLine();
+        if (attempts >= 3)
+            sb.AppendLine($"> {TaskDossier.TooManyAttemptsWarning}");
+        if (errors.Count > 0)
+        {
+            sb.AppendLine($"## Errors ({errors.Count}, deduplicated)");
+            for (var i = 0; i < errors.Count; i++)
+                sb.AppendLine($"{i + 1}. {errors[i]}");
+            sb.AppendLine();
+        }
+        if (comparison is not null
+            && (comparison.New.Count + comparison.Fixed.Count
+                + comparison.StillPresent.Count + comparison.Regressed.Count) > 0)
+        {
+            sb.AppendLine("## Compared with the previous attempt");
+            sb.AppendLine(comparison.Detail());
+            sb.AppendLine();
+        }
+
+        if (root is not null && errors.Count > 0)
+        {
+            var config = BridgeConfig.Load(root);
+            var scan = Scanner.ScanDetailed(root, config);
+            var byPath = scan.Files.ToDictionary(
+                f => f.RelativePath, StringComparer.OrdinalIgnoreCase);
+            var errorFiles = new List<ProjectFile>();
+            foreach (var error in errors)
+            {
+                var rel = Relativize(root, error.File);
+                if (byPath.TryGetValue(rel, out var file)
+                    && errorFiles.All(f => f.RelativePath != file.RelativePath))
+                    errorFiles.Add(file);
+                else
+                {
+                    // Absolute or partial path: match by file name.
+                    var name = Path.GetFileName(rel);
+                    var match = scan.Files.FirstOrDefault(f =>
+                        string.Equals(Path.GetFileName(f.RelativePath), name,
+                            StringComparison.OrdinalIgnoreCase));
+                    if (match is not null
+                        && errorFiles.All(f => f.RelativePath != match.RelativePath))
+                        errorFiles.Add(match);
+                }
+            }
+
+            var spent = 0;
+            var included = new List<ProjectFile>();
+            foreach (var file in errorFiles.Take(6))
+            {
+                var text = Scanner.ReadText(file);
+                if (Scanner.ContainsSecret(text)) continue;
+                var tokens = Util.EstimateTokens(text);
+                if (spent + tokens > 14000 && included.Count > 0) break;
+                spent += tokens;
+                included.Add(file);
+                sb.AppendLine($"## File: {file.RelativePath}");
+                sb.AppendLine("```");
+                sb.AppendLine(text);
+                sb.AppendLine("```");
+                sb.AppendLine();
+            }
+
+            // Relation hints: where the types used in error files live,
+            // plus DI/EF lines mentioning them.
+            var typeToFile = new Dictionary<string, string>();
+            var contents = new Dictionary<string, string>();
+            foreach (var f in scan.Files.Where(f => f.Extension == ".cs"))
+            {
+                var text = Scanner.ReadText(f);
+                if (Scanner.ContainsSecret(text)) continue;
+                contents[f.RelativePath] = text;
+                foreach (var type in Scanner.DeclaredTypes(text))
+                    typeToFile.TryAdd(type, f.RelativePath);
+            }
+            var hints = new SortedSet<string>();
+            foreach (var file in included)
+            {
+                if (!contents.TryGetValue(file.RelativePath, out var text)) continue;
+                foreach (var word in Regex.Matches(text, @"\b[A-Z]\w{2,}\b")
+                             .Select(m => m.Value).Distinct())
+                    if (typeToFile.TryGetValue(word, out var where)
+                        && included.All(f => f.RelativePath != where))
+                        hints.Add($"{word}  ->  {where}");
+            }
+            if (hints.Count > 0)
+            {
+                sb.AppendLine("## Dependency hints");
+                foreach (var hint in hints.Take(25)) sb.AppendLine($"- {hint}");
+                sb.AppendLine();
+            }
+        }
+
         var lines = Util.NormalizeNewlines(log).Split('\n');
-        var tail = string.Join("\n", lines.TakeLast(200));
-        return $"""
-            # Build/test failed after applying your patch
-
-            Command: {command}
-            Exit code: {exitCode}
-            Changed files: {string.Join(", ", changedFiles)}
-
-            Fix the error below with the smallest possible change.
-            Reply with ONLY patch blocks in the same <<<FILE ...>>> /
-            <<<SEARCH>>> / <<<REPLACE>>> / <<<END>>> format as before.
-            Do not invent files or APIs; if you need a file you cannot see, name it and stop.
-
-            ## Error output (last {Math.Min(200, lines.Length)} lines)
-            ```
-            {tail}
-            ```
-            """;
+        var tail = string.Join("\n", lines.TakeLast(120));
+        sb.AppendLine($"## Raw error output (last {Math.Min(120, lines.Length)} lines)");
+        sb.AppendLine("```");
+        sb.AppendLine(tail);
+        sb.AppendLine("```");
+        return sb.ToString();
     }
 
-    private static string WriteErrorPack(
-        string root, string command, int exitCode, string log, List<PlannedChange> plan)
+    private static string Relativize(string root, string path)
     {
-        var dir = Path.Combine(root, ".chatbridge");
-        Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, "error-pack.md");
-        File.WriteAllText(path, BuildErrorPack(
-            command, exitCode, log, plan.Select(p => p.RelativePath)));
-        return path;
+        var normalized = path.Replace('\\', '/');
+        var rootNormalized = Path.GetFullPath(root).Replace('\\', '/').TrimEnd('/');
+        return normalized.StartsWith(rootNormalized + "/", StringComparison.OrdinalIgnoreCase)
+            ? normalized[(rootNormalized.Length + 1)..]
+            : normalized.TrimStart('.', '/');
+    }
+
+    // ---------------------------------------------------------- checkpoint
+    public static int CheckpointCommand(string[] args)
+    {
+        var a = new Args(args);
+        var root = Path.GetFullPath(a.ProjectPath);
+        var outPath = a.Get("out")
+            ?? Path.Combine(root, ".chatbridge", "checkpoint.md");
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        var pack = Checkpoint.Build(root);
+        File.WriteAllText(outPath, pack);
+        Console.WriteLine($"Checkpoint written: {outPath}");
+        Console.WriteLine($"Estimated tokens: {Util.EstimateTokens(pack):N0}");
+        Console.WriteLine("Paste it into the other chatbot to continue exactly where this one stopped.");
+        RecentProjects.Register(root);
+        return 0;
+    }
+
+    // ----------------------------------------------------------------- map
+    public static int MapCommand(string[] args)
+    {
+        var a = new Args(args);
+        var root = Path.GetFullPath(a.ProjectPath);
+        var outPath = a.Get("out")
+            ?? Path.Combine(root, ".chatbridge", "codebase-map.md");
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        var map = CodebaseMap.Build(root);
+        File.WriteAllText(outPath, map);
+        Console.WriteLine($"Codebase map written: {outPath}");
+        Console.WriteLine($"Estimated tokens: {Util.EstimateTokens(map):N0}");
+        RecentProjects.Register(root);
+        return 0;
     }
 
     // ------------------------------------------------------------ continue

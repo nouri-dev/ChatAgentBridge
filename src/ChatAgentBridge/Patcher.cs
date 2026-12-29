@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace ChatAgentBridge;
 
-public sealed record Patch(string RelativePath, string? Search, string Replace, bool IsCreate);
+public sealed record Patch(string RelativePath, string? Search, string Replace, bool IsCreate, bool IsFullFile = false);
 
 public sealed record PlannedChange(
     string RelativePath, string FullPath, string? OriginalContent, string NewContent, bool IsCreate,
@@ -13,7 +13,7 @@ public sealed record PlannedChange(
 public static class Patcher
 {
     private static readonly Regex BlockRegex = new(
-        @"<<<(FILE|CREATE)\s+([^>\r\n]+)>>>\s*\n(.*?)\n<<<END>>>",
+        @"<<<(FILE|CREATE|FULLFILE)\s+([^>\r\n]+)>>>\s*\n(.*?)\n<<<END>>>",
         RegexOptions.Singleline | RegexOptions.Compiled);
 
     public static List<Patch> Parse(string response)
@@ -29,6 +29,14 @@ public static class Patcher
             if (kind == "CREATE")
             {
                 patches.Add(new Patch(path, null, body + "\n", IsCreate: true));
+                continue;
+            }
+            if (kind == "FULLFILE")
+            {
+                // Whole-file replacement: the fallback when patch blocks
+                // keep failing. Same safety checks as any other block.
+                patches.Add(new Patch(path, null, body + "\n",
+                    IsCreate: false, IsFullFile: true));
                 continue;
             }
 
@@ -73,7 +81,11 @@ public static class Patcher
             }
 
             string next;
-            if (patch.IsCreate)
+            if (patch.IsFullFile)
+            {
+                next = patch.Replace;
+            }
+            else if (patch.IsCreate)
             {
                 if (current is not null)
                     throw new BridgeException($"CREATE target already exists: {patch.RelativePath}");
@@ -102,7 +114,7 @@ public static class Patcher
             plan.Add(new PlannedChange(
                 patch.RelativePath, full,
                 raw is null ? null : Util.NormalizeNewlines(raw),
-                next, patch.IsCreate, raw,
+                next, patch.IsCreate || (patch.IsFullFile && raw is null), raw,
                 raw is not null && raw.Contains("\r\n") ? "\r\n" : "\n"));
         }
         return plan;
