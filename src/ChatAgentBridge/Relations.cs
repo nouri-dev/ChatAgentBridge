@@ -44,6 +44,11 @@ public static class Relations
             foreach (var f in files)
             {
                 if (f.RelativePath == sel.RelativePath) continue;
+                // Generated packs mention every type; never suggest them.
+                var fileName = Path.GetFileName(f.RelativePath);
+                if (fileName.EndsWith("-pack.md", StringComparison.OrdinalIgnoreCase) ||
+                    fileName is "context-pack.md" or "CONTINUE_PROJECT.md" or
+                    "checkpoint-pack.md" or "error-pack.md") continue;
                 var name = Path.GetFileNameWithoutExtension(f.RelativePath);
                 var content = Content(f);
 
@@ -104,7 +109,7 @@ public static class Relations
         {
             ".cs" or ".cshtml" or ".razor" => 30,
             ".js" or ".ts" or ".css" => 15,
-            ".md" or ".txt" => -40,
+            ".md" or ".txt" => -100,
             _ => 0,
         };
         return scores
