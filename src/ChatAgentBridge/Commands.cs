@@ -608,7 +608,8 @@ public static class Commands
         // count attempts. Never loops by itself; the user approves each fix.
         string FailurePack(string command, int exit, string log)
         {
-            var errors = ErrorParser.Parse(log);
+            log = Scanner.RedactSecrets(log);
+        var errors = ErrorParser.Parse(log);
             var comparison = ErrorTracker.RecordFailure(root, errors);
             var attempts = TaskDossier.RecordAttempt(root, dossierId, success: false);
             Console.Error.WriteLine($"مقایسهٔ خطاها با تلاش قبلی: {comparison.SummaryFa()}");
@@ -706,6 +707,7 @@ public static class Commands
         IEnumerable<string> changedFiles, ErrorComparison? comparison, int attempts)
     {
         var changed = changedFiles.ToList();
+        log = Scanner.RedactSecrets(log);
         var errors = ErrorParser.Parse(log);
         var sb = new StringBuilder();
         sb.AppendLine("# TASK: Fix build/test errors");

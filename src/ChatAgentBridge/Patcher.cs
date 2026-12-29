@@ -80,6 +80,10 @@ public static class Patcher
 
         foreach (var patch in patches)
         {
+            if (patch.RelativePath.Split('/').Any(s =>
+                    s.TrimEnd('.', ' ').ToLowerInvariant() is ".git" or ".chatbridge"))
+                throw new BridgeException(
+                    $"Protected folder, refusing to patch: {patch.RelativePath}");
             if (Scanner.IsSecretPath(patch.RelativePath))
                 throw new BridgeException($"Refusing to patch a secret-looking file: {patch.RelativePath}");
             if (Scanner.ContainsSecret(patch.Replace))

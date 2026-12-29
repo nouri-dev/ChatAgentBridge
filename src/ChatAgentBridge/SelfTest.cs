@@ -709,14 +709,22 @@ public static class SelfTest
                     && !r.Path.Contains("appsettings") && !r.Path.Contains(".env")));
 
             var prose = "در فایل Models/Comment.cs این خط را اضافه کن:\n```csharp\n" +
-                "    public string Text { get; set; } = \"\";\n" +
-                "    public bool AutoFilled { get; set; }\n```\n";
+                "    public int Id { get; set; }\n" +
+                "    public bool AutoFilled { get; set; }\n" +
+                "    public string Text { get; set; } = \"\";\n```\n";
             var filled = AutoFill.Convert(root, BridgeConfig.Load(root), prose);
             Check("prose reply auto-converts to anchored patch",
                 filled.Patch.Contains("<<<FILE Models/Comment.cs>>>")
                 && filled.Patch.Contains("AutoFilled")
                 && filled.Notes.Count > 0);
 
+            Check("protected folders cannot be patched",
+                Throws(() => Patcher.Plan(root,
+                    Patcher.Parse("<<<CREATE .chatbridge/config.json>>>\n{}\n<<<END>>>"))));
+            Check("ordinary password assignment is not a secret",
+                !Scanner.ContainsSecret("user.Password = model.Password;"));
+            Check("secret values are redacted from logs",
+                !Scanner.RedactSecrets("Password=\"hunter2secret\"").Contains("hunter2secret"));
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
                 && Util.EstimateTokens("") == 0);

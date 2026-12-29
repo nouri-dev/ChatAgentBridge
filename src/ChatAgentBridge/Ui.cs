@@ -247,7 +247,7 @@ public static class Ui
                         project, out var log, 300, echo: false);
                     if (exit != 0 || !File.Exists(outFile))
                         return Ok(new { installed = true, message = "Repomix خطا داد: " + log });
-                    var pack = File.ReadAllText(outFile);
+                    var pack = Scanner.RedactSecrets(File.ReadAllText(outFile));
                     return Ok(new
                     {
                         installed = true,
@@ -304,7 +304,7 @@ public static class Ui
                         packArgs.Add(string.Join(",", selected));
                     }
                     var result = Commands.PackCore(packArgs.ToArray());
-                    var pack = File.ReadAllText(outFile);
+                    var pack = Scanner.RedactSecrets(File.ReadAllText(outFile));
                     return Ok(new
                     {
                         pack,
@@ -945,7 +945,7 @@ public static class Ui
             $('files').innerHTML = allFiles
               .filter(f => !q || f.path.toLowerCase().includes(q) ||
                 (contentHits && contentHits.has(f.path)))
-              .map(f => '<label><input type="checkbox" value="' + f.path + '"' + (checked.has(f.path)?' checked':'') + '> ' + f.path + '<span class="tok">' + f.tokens.toLocaleString() + '</span></label>')
+              .map(f => '<label><input type="checkbox" value="' + escapeHtml(f.path) + '"' + (checked.has(f.path)?' checked':'') + '> ' + escapeHtml(f.path) + '<span class="tok">' + f.tokens.toLocaleString() + '</span></label>')
               .join('') || '<span class="muted">فایلی نیست.</span>';
             updateMeter();
           }
@@ -1104,7 +1104,7 @@ public static class Ui
                   '<button class="secondary" onclick="copyContinueMessage()">کپی پیام ادامه برای چت‌بات</button>'
                 : '';
               $('diff').innerHTML = j.changes.map(c =>
-                '<pre><b>' + c.kind + ' ' + c.path + '</b>\n' +
+                '<pre><b>' + escapeHtml(c.kind + ' ' + c.path) + '</b>\n' +
                 c.removed.map(l=>'<span class="del">- ' + escapeHtml(l) + '</span>').join('\n') +
                 (c.removed.length && c.added.length ? '\n' : '') +
                 c.added.map(l=>'<span class="add">+ ' + escapeHtml(l) + '</span>').join('\n') +

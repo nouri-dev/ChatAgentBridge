@@ -115,7 +115,7 @@ public static class MessageFlow
     // "Lazy" replies: the chatbot skipped part of the file instead of
     // sending it whole. Applying those would silently lose code.
     private static readonly Regex LazyReply = new(
-        @"بقیه[ٔ ]*(کد|فایل)?[^\n]{0,20}بدون تغییر|بدون تغییر باقی|rest (of the (code|file) )?(remains |stays )?unchanged|unchanged rest|existing code (remains|unchanged)|\.\.\.\s*(rest|remaining|بقیه)",
+        @"بقیه[ٔ ]*(کد|فایل)?[^\n]{0,20}بدون تغییر|بدون تغییر باقی|rest (of the (code|file) )?(remains |stays )?unchanged|unchanged rest|existing code|keep existing|unchanged code|\.\.\.\s*(rest|remaining|بقیه)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>A bare "..." / "…" line standing alone as code. Lines

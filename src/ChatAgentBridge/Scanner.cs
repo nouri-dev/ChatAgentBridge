@@ -49,7 +49,8 @@ public static class Scanner
         @"(BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY" +
         @"|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}" +
         @"|AKIA[0-9A-Z]{16}" +
-        @"|Password\s*=\s*[^;\s""']{4,}|Pwd\s*=\s*[^;\s""']{4,}" +
+        @"|Password\s*=\s*[""'][^""']{4,}[""']|Pwd\s*=\s*[""'][^""']{4,}[""']" +
+        @"|Password\s*=\s*[A-Za-z0-9_!@#$%^&*+-]*\d[A-Za-z0-9_!@#$%^&*+-]{7,}" +
         @"|Bearer\s+[A-Za-z0-9._~+/=-]{16,}" +
         @"|client_secret\s*[:=]\s*[""'][^""'\s]{8,}[""']" +
         @"|client_secret\s*[:=]\s*[A-Za-z0-9_-]*\d[A-Za-z0-9_-]{7,}" +
@@ -67,6 +68,11 @@ public static class Scanner
     }
 
     public static bool ContainsSecret(string content) => SecretContent.IsMatch(content);
+
+    /// <summary>Mask secret-looking values in text leaving the tool
+    /// (build logs, error packs, Repomix output).</summary>
+    public static string RedactSecrets(string text) =>
+        SecretContent.Replace(text, "[REDACTED]");
 
     public static List<ProjectFile> Scan(string root, BridgeConfig config) =>
         ScanDetailed(root, config).Files;
