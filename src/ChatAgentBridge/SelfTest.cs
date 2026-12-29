@@ -134,6 +134,14 @@ public static class SelfTest
             Check("ui scan lists files without secrets",
                 uiScan.Status == 200 && uiScan.Payload.Contains("Comment.cs")
                 && !uiScan.Payload.Contains("appsettings"));
+            var uiSearch = UiPost("/api/search",
+                UiBody(new { path = root, q = "class Comment" }));
+            Check("content search finds file by inner text",
+                uiSearch.Status == 200 && uiSearch.Payload.Contains("Comment.cs"));
+            var uiRelated = UiPost("/api/related",
+                UiBody(new { path = root, files = new[] { "Models/Comment.cs" } }));
+            Check("related endpoint suggests controller",
+                uiRelated.Status == 200 && uiRelated.Payload.Contains("CommentsController"));
             Check("ui api refuses without token",
                 UiPost("/api/scan", UiBody(new { path = root }), token: null).Status == 403);
             Check("ui api refuses bad Origin",

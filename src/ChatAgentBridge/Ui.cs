@@ -228,6 +228,15 @@ public static class Ui
                         profile = config.Profile ?? "generic",
                     });
                 }
+                case "/api/search":
+                {
+                    var q = GetString(root, "q") ?? "";
+                    var hits = q.Length < 2 ? [] : Scanner.Scan(project, config)
+                        .Where(f => Scanner.ReadText(f)
+                            .Contains(q, StringComparison.OrdinalIgnoreCase))
+                        .Select(f => f.RelativePath).Take(50).ToList();
+                    return Ok(new { hits });
+                }
                 case "/api/related":
                 {
                     var selected = GetStringArray(root, "files");
@@ -671,9 +680,12 @@ public static class Ui
             <span class="muted">اسکن هنگام انتخاب پروژه خودکار انجام می‌شود؛ این دکمه برای اسکن دستی دوباره است.</span>
             <p class="muted" id="scanInfo"></p>
             <div class="muted" id="skippedInfo"></div>
-            <label>جستجو در فایل‌ها</label>
+            <label>قالب‌های آمادهٔ بخش‌های پروژه</label>
+            <div class="chips" id="presets"></div>
+            <label>جستجو در فایل‌ها (اسم یا متن داخل فایل)</label>
             <input type="text" id="filter" oninput="renderFiles()">
-            <div id="files" onchange="suggestRelated()"><span class="muted">اول اسکن کن.</span></div>
+            <p class="muted" id="tokenMeter"></p>
+            <div id="files" onchange="updateMeter();suggestRelated()"><span class="muted">اول اسکن کن.</span></div>
             <div id="relatedBox" style="display:none;margin-top:10px">
               <b>فایل‌های وابستهٔ پیشنهادی</b>
               <span class="muted">— این‌ها به انتخابت وصل‌اند؛ اضافه‌کردنشان بسته را کامل‌تر می‌کند.</span>
@@ -824,6 +836,11 @@ public static class Ui
           // Auto-scan: no button press needed when a project is already set,
           // picked from recent, chosen in the folder picker, or typed.
           if ($('path').value) scan();
+          setInterval(() => {
+            if (document.visibilityState === 'visible' && $('path').value.trim())
+              scan(true);
+          }, 20000);
+          $('budget')?.addEventListener('input', updateMeter);
           let pathTimer = null;
           $('path').addEventListener('input', () => {
             clearTimeout(pathTimer);
@@ -833,7 +850,7 @@ public static class Ui
             try{ const j = await api('/api/init', {path:$('path').value}); $('status').textContent = j.message; renderRecent(j.recent); }
             catch(e){ showError(e); }
           }
-          async function scan(){
+          async function scan(silent){
             try{
               const j = await api('/api/scan', {path:$('path').value});
               allFiles = j.files;
@@ -841,17 +858,58 @@ public static class Ui
               $('skippedInfo').innerHTML = (j.skipped && j.skipped.length)
                 ? 'ردشده‌ها:<br>' + j.skipped.map(x => escapeHtml(x.path) + ' — ' + escapeHtml(x.reason)).join('<br>')
                 : '';
-              renderFiles(); renderRecent(j.recent);
+              renderFiles(); renderPresets(); renderRecent(j.recent);
               if (j.profile) { $('profile').value = j.profile; profileChanged(false); }
-            }catch(e){ showError(e); }
+            }catch(e){ if(!silent) showError(e); }
           }
+          const PRESETS = [
+            ['مقاله‌ها','article'],['نظرات','comment'],['کاربران','user'],
+            ['مدیریت','admin'],['ورود و امنیت','login|auth|identity'],
+            ['محصولات','product'],['سفارش‌ها','order'],['دسته‌بندی','categor'],
+            ['داشبورد','dashboard'],['وبلاگ','blog'],['بازی','game'],
+            ['تنظیمات','setting'],['ایمیل','email|mail'],['جستجو','search']];
+          function renderPresets(){
+            $('presets').innerHTML = PRESETS
+              .filter(([,pat]) => allFiles.some(f => new RegExp(pat,'i').test(f.path)))
+              .map(([label,pat]) => '<button class="chip" onclick="applyPreset(this)" data-pat="' + pat + '">' + label + '</button>')
+              .join('') || '<span class="muted">بعد از اسکن، قالب‌های بخش‌های پروژه اینجا می‌آیند.</span>';
+          }
+          function applyPreset(btn){
+            const re = new RegExp(btn.dataset.pat,'i');
+            allFiles.filter(f=>re.test(f.path)).forEach(f=>tickFile(f.path));
+            updateMeter(); suggestRelated();
+          }
+          function updateMeter(){
+            const checked = [...document.querySelectorAll('#files input:checked')].map(x=>x.value);
+            const tokens = allFiles.filter(f=>checked.includes(f.path))
+              .reduce((s,f)=>s+f.tokens,0);
+            const budget = +($('budget')?.value || 30000);
+            $('tokenMeter').textContent = checked.length
+              ? checked.length + ' فایل انتخاب شده، حدود ' + tokens.toLocaleString() +
+                ' توکن از بودجهٔ ' + budget.toLocaleString() +
+                (tokens > budget ? ' — از بودجه بیشتر است؛ فایل کم کن یا بودجه را بالا ببر.' : ' — داخل بودجه است.')
+              : 'هنوز فایلی انتخاب نشده است.';
+          }
+          let searchTimer = null, contentHits = null;
           function renderFiles(){
             const q = $('filter').value.toLowerCase();
             const checked = new Set([...document.querySelectorAll('#files input:checked')].map(x=>x.value));
+            if (q.length >= 2 && !allFiles.some(f=>f.path.toLowerCase().includes(q))) {
+              clearTimeout(searchTimer);
+              searchTimer = setTimeout(async () => {
+                try{
+                  const j = await api('/api/search', {path:$('path').value, q});
+                  contentHits = new Set(j.hits || []);
+                  renderFiles();
+                }catch(e){}
+              }, 500);
+            } else if (!q) contentHits = null;
             $('files').innerHTML = allFiles
-              .filter(f => f.path.toLowerCase().includes(q))
+              .filter(f => !q || f.path.toLowerCase().includes(q) ||
+                (contentHits && contentHits.has(f.path)))
               .map(f => '<label><input type="checkbox" value="' + f.path + '"' + (checked.has(f.path)?' checked':'') + '> ' + f.path + '<span class="tok">' + f.tokens.toLocaleString() + '</span></label>')
               .join('') || '<span class="muted">فایلی نیست.</span>';
+            updateMeter();
           }
           let relatedTimer = null, lastRelated = [];
           function suggestRelated(){
