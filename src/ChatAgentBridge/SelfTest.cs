@@ -91,6 +91,24 @@ public static class SelfTest
                 Patcher.Plan(root, Patcher.Parse(
                     "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\nnot present\n<<<REPLACE>>>\nx\n<<<END>>>\n"))));
 
+            var uiPage = Ui.Handle("GET", "/", "", root);
+            Check("ui page renders", uiPage.Status == 200 && uiPage.Payload.Contains("Chat"));
+            var uiScan = Ui.Handle("POST", "/api/scan", "{\"path\":" + System.Text.Json.JsonSerializer.Serialize(root) + "}", root);
+            Check("ui scan lists files without secrets",
+                uiScan.Status == 200 && uiScan.Payload.Contains("Comment.cs")
+                && !uiScan.Payload.Contains("appsettings"));
+            var uiPreview = Ui.Handle("POST", "/api/preview",
+                System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    path = root,
+                    response = "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\n    public int Id { get; set; }\n<<<REPLACE>>>\n    public int Id { get; set; }\n    public bool Approved { get; set; }\n<<<END>>>\n",
+                }), root);
+            Check("ui preview shows diff",
+                uiPreview.Status == 200 && uiPreview.Payload.Contains("Approved"));
+            var uiApplyNoConfirm = Ui.Handle("POST", "/api/apply",
+                System.Text.Json.JsonSerializer.Serialize(new { path = root, response = "x" }), root);
+            Check("ui apply refuses without confirmation", uiApplyNoConfirm.Status == 400);
+
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
                 && Util.EstimateTokens("") == 0);

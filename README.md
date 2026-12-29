@@ -22,6 +22,19 @@
 
 ## اجرا
 
+### محیط کاربری گرافیکی (پیشنهادی)
+
+```powershell
+cd ChatAgentBridge
+dotnet run --project src/ChatAgentBridge -- ui "D:\my website\AmirPortfolio"
+```
+
+مرورگر روی `http://127.0.0.1:5317` باز می‌شود؛ فقط روی کامپیوتر خودت است و
+از بیرون قابل دسترسی نیست. چهار قدم دارد: انتخاب پروژه و فایل‌ها، ساخت و کپی
+بسته، پیست پاسخ چت‌بات و دیدن Diff، تأیید و اعمال با Build/Test.
+
+### خط فرمان
+
 ```powershell
 cd ChatAgentBridge
 dotnet run --project src/ChatAgentBridge -- init "D:\my website\AmirPortfolio"
@@ -89,10 +102,11 @@ dotnet run --project src/ChatAgentBridge -- selftest
 ## نقشهٔ راه
 
 - [x] v0.1 اسکن + نقشهٔ امضاها + بستهٔ بودجه‌دار + اعمال Patch با تأیید و پشتیبان
+- [x] v0.2 محیط کاربری محلی فارسی (`chatbridge ui`)
 - [ ] انتخاب خودکار دقیق‌تر فایل‌های مرتبط (وابستگی Razor/DI/EF)
 - [ ] Preset برای هر بخش پروژه (مثلاً articles، comments، admin)
 - [ ] خروجی گرفتن از خطای Build به‌صورت بستهٔ آماده برای چت‌بات
-- [ ] رابط گرافیکی دسکتاپ
+- [ ] نصب‌کنندهٔ ویندوز و آیکون دسکتاپ
 
 ## مجوز
 

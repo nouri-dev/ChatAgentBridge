@@ -37,6 +37,7 @@ public static class Program
                 "pack" => Commands.Pack(rest),
                 "apply" => Commands.Apply(rest),
                 "restore" => Commands.Restore(rest),
+                "ui" => Ui.Run(rest),
                 "selftest" => SelfTest.Run(),
                 _ => Unknown(args[0]),
             };
@@ -71,6 +72,7 @@ public static class Program
                                  [--dry-run] [--yes]
                                  [--build "dotnet build"] [--test "dotnet test"]
               chatbridge restore [projectPath] [--backup 20261229-113000]
+              chatbridge ui      [projectPath] [--port 5317]
               chatbridge selftest
 
             Flow:
