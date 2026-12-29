@@ -1,5 +1,7 @@
 # ChatAgentBridge
 
+<img src="assets/icon.png" width="96" alt="ChatAgentBridge icon">
+
 **Use cheap web chatbots (ChatGPT / Claude / Gemini / DeepSeek) like a coding agent — no API key, no extra subscription.**
 
 ChatAgentBridge is a local, human-in-the-loop bridge for multi-file projects: it builds a focused, token-budgeted context pack from your codebase (secret files are always excluded), you paste it into any web chatbot, paste the reply back, review an exact diff, and only then apply — with backups, build/test, a structured error loop, per-project memory, and a Persian desktop UI (WinForms + WebView2) plus CLI. The core has zero package dependencies (.NET 10).

@@ -9,6 +9,7 @@
     <RootNamespace>ChatAgentBridge.Desktop</RootNamespace>
     <!-- Lets the project restore/build on non-Windows CI too. -->
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ApplicationIcon>app.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\ChatAgentBridge\ChatAgentBridge.csproj" />
