@@ -177,6 +177,19 @@ public static class Util
         if (!full.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(full, fullRoot, StringComparison.OrdinalIgnoreCase))
             throw new BridgeException($"Path escapes the project: {relativePath}");
+        // Refuse symlinks/junctions below the root: a lexical path inside the
+        // project can still point outside it through a link.
+        var current = fullRoot;
+        foreach (var segment in Path.GetRelativePath(fullRoot, full)
+                     .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+        {
+            if (segment is "." or "") continue;
+            current = Path.Combine(current, segment);
+            if ((File.Exists(current) || Directory.Exists(current))
+                && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                throw new BridgeException(
+                    $"Path goes through a link (symlink/junction), refusing: {relativePath}");
+        }
         return full;
     }
 

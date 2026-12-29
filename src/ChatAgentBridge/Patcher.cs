@@ -5,7 +5,8 @@ namespace ChatAgentBridge;
 public sealed record Patch(string RelativePath, string? Search, string Replace, bool IsCreate);
 
 public sealed record PlannedChange(
-    string RelativePath, string FullPath, string? OriginalContent, string NewContent, bool IsCreate);
+    string RelativePath, string FullPath, string? OriginalContent, string NewContent, bool IsCreate,
+    string? OriginalRawContent = null, string Newline = "\n");
 
 /// <summary>Parses chatbot patch blocks, validates the whole plan before
 /// writing anything, backs up originals, then applies atomically per file.</summary>
@@ -97,12 +98,57 @@ public static class Patcher
             working[patch.RelativePath] = next;
             plan.RemoveAll(p => string.Equals(p.RelativePath, patch.RelativePath,
                 StringComparison.OrdinalIgnoreCase));
+            var raw = File.Exists(full) ? File.ReadAllText(full) : null;
             plan.Add(new PlannedChange(
                 patch.RelativePath, full,
-                File.Exists(full) ? Util.NormalizeNewlines(File.ReadAllText(full)) : null,
-                next, patch.IsCreate));
+                raw is null ? null : Util.NormalizeNewlines(raw),
+                next, patch.IsCreate, raw,
+                raw is not null && raw.Contains("\r\n") ? "\r\n" : "\n"));
         }
         return plan;
+    }
+
+    /// <summary>Exact line diff (common prefix/suffix trimmed, then LCS on the
+    /// changed middle). Duplicate lines are preserved, unlike a set diff.</summary>
+    public static List<(char Kind, string Line)> DiffLines(string? oldText, string newText)
+    {
+        var oldLines = (oldText ?? "").Split('\n');
+        var newLines = newText.Split('\n');
+        var start = 0;
+        while (start < oldLines.Length && start < newLines.Length
+               && oldLines[start] == newLines[start]) start++;
+        var oldEnd = oldLines.Length - 1;
+        var newEnd = newLines.Length - 1;
+        while (oldEnd >= start && newEnd >= start && oldLines[oldEnd] == newLines[newEnd])
+        {
+            oldEnd--; newEnd--;
+        }
+        var a = oldLines[start..(oldEnd + 1)];
+        var b = newLines[start..(newEnd + 1)];
+        var result = new List<(char, string)>();
+        if ((long)a.Length * b.Length > 2_000_000)
+        {
+            // Very large changed block: exact block replace, duplicates kept.
+            result.AddRange(a.Select(l => ('-', l)));
+            result.AddRange(b.Select(l => ('+', l)));
+            return result;
+        }
+        var dp = new int[a.Length + 1, b.Length + 1];
+        for (var i = a.Length - 1; i >= 0; i--)
+            for (var j = b.Length - 1; j >= 0; j--)
+                dp[i, j] = a[i] == b[j]
+                    ? dp[i + 1, j + 1] + 1
+                    : Math.Max(dp[i + 1, j], dp[i, j + 1]);
+        int x = 0, y = 0;
+        while (x < a.Length && y < b.Length)
+        {
+            if (a[x] == b[y]) { x++; y++; }
+            else if (dp[x + 1, y] >= dp[x, y + 1]) result.Add(('-', a[x++]));
+            else result.Add(('+', b[y++]));
+        }
+        while (x < a.Length) result.Add(('-', a[x++]));
+        while (y < b.Length) result.Add(('+', b[y++]));
+        return result;
     }
 
     public static void PrintPreview(List<PlannedChange> plan)
@@ -112,23 +158,23 @@ public static class Patcher
             Console.WriteLine(change.IsCreate
                 ? $"CREATE {change.RelativePath}"
                 : $"MODIFY {change.RelativePath}");
-            var oldLines = (change.OriginalContent ?? "").Split('\n');
-            var newLines = change.NewContent.Split('\n');
-            var oldSet = new HashSet<string>(oldLines);
-            var newSet = new HashSet<string>(newLines);
-            foreach (var line in oldLines.Where(l => !newSet.Contains(l)).Take(40))
-                Console.WriteLine($"  - {line}");
-            foreach (var line in newLines.Where(l => !oldSet.Contains(l)).Take(40))
-                Console.WriteLine($"  + {line}");
+            var diff = DiffLines(change.OriginalContent, change.NewContent);
+            foreach (var (kind, line) in diff.Take(200))
+                Console.WriteLine($"  {kind} {line}");
+            if (diff.Count > 200)
+                Console.WriteLine($"  ... and {diff.Count - 200} more changed lines");
             Console.WriteLine();
         }
     }
 
-    /// <summary>Back up originals, then write each file via temp + move.</summary>
+    /// <summary>Back up originals, then write each file via temp + move.
+    /// If any write fails, already-written files are rolled back.</summary>
     public static string Apply(string root, List<PlannedChange> plan)
     {
-        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
         var backupDir = Path.Combine(root, ".chatbridge", "backups", stamp);
+        for (var n = 2; Directory.Exists(backupDir); n++)
+            backupDir = Path.Combine(root, ".chatbridge", "backups", $"{stamp}-{n}");
         Directory.CreateDirectory(backupDir);
 
         var manifest = new List<string>();
@@ -138,7 +184,7 @@ public static class Patcher
             {
                 var backupFile = Path.Combine(backupDir, change.RelativePath);
                 Directory.CreateDirectory(Path.GetDirectoryName(backupFile)!);
-                File.WriteAllText(backupFile, change.OriginalContent);
+                File.WriteAllText(backupFile, change.OriginalRawContent ?? change.OriginalContent);
                 manifest.Add($"{change.RelativePath}\texisted");
             }
             else
@@ -148,12 +194,42 @@ public static class Patcher
         }
         File.WriteAllLines(Path.Combine(backupDir, "manifest.txt"), manifest);
 
-        foreach (var change in plan)
+        var written = new List<PlannedChange>();
+        try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(change.FullPath)!);
-            var temp = change.FullPath + ".chatbridge.tmp";
-            File.WriteAllText(temp, change.NewContent);
-            File.Move(temp, change.FullPath, overwrite: true);
+            foreach (var change in plan)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(change.FullPath)!);
+                var temp = change.FullPath + ".chatbridge.tmp";
+                var content = change.Newline == "\r\n"
+                    ? change.NewContent.Replace("\n", "\r\n")
+                    : change.NewContent;
+                File.WriteAllText(temp, content);
+                File.Move(temp, change.FullPath, overwrite: true);
+                written.Add(change);
+            }
+        }
+        catch (Exception ex)
+        {
+            foreach (var change in written)
+            {
+                try
+                {
+                    if (change.OriginalRawContent is null && change.OriginalContent is null)
+                        File.Delete(change.FullPath);
+                    else
+                        File.WriteAllText(change.FullPath,
+                            change.OriginalRawContent ?? change.OriginalContent);
+                }
+                catch { /* best effort; backup remains for manual restore */ }
+            }
+            foreach (var change in plan)
+            {
+                try { File.Delete(change.FullPath + ".chatbridge.tmp"); } catch { }
+            }
+            throw new BridgeException(
+                $"Apply failed ({ex.Message}). {written.Count} written file(s) were rolled back; " +
+                $"backup kept at {backupDir}.");
         }
         return backupDir;
     }

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -18,25 +19,26 @@ public static class Ui
         var startPath = Path.GetFullPath(a.ProjectPath);
         var port = a.GetInt("port", 5317);
 
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
         using var listener = new HttpListener();
         string url;
         while (true)
         {
-            url = $"http://127.0.0.1:{port}/";
+            url = $"http://127.0.0.1:{port}/?token={token}";
             listener.Prefixes.Clear();
-            listener.Prefixes.Add(url);
+            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
             try { listener.Start(); break; }
             catch (HttpListenerException) when (port < 5337) { port++; }
         }
 
         Console.WriteLine($"ChatAgentBridge UI: {url}");
-        Console.WriteLine("Press Ctrl+C to stop. The UI is local only (127.0.0.1).");
+        Console.WriteLine("Press Ctrl+C to stop. The UI is local only (127.0.0.1) and the link above carries a one-run token; do not share it.");
         TryOpenBrowser(url);
 
         while (true)
         {
             var context = listener.GetContext();
-            _ = Task.Run(() => Serve(context, startPath));
+            _ = Task.Run(() => Serve(context, startPath, token, port));
         }
     }
 
@@ -54,19 +56,40 @@ public static class Ui
         catch { /* user can open the printed URL manually */ }
     }
 
-    private static void Serve(HttpListenerContext context, string startPath)
+    private const int MaxBodyBytes = 2 * 1024 * 1024;
+
+    private static void Serve(HttpListenerContext context, string startPath, string token, int port)
     {
         try
         {
             var request = context.Request;
-            var body = "";
-            if (request.HasEntityBody)
+            string body = "";
+            int status; string contentType; string payload;
+            if (request.ContentLength64 > MaxBodyBytes)
             {
-                using var reader = new StreamReader(request.InputStream, Encoding.UTF8);
-                body = reader.ReadToEnd();
+                (status, contentType, payload) = (413, "application/json; charset=utf-8",
+                    Json(new { error = "request body too large" }));
             }
-            var (status, contentType, payload) = Handle(
-                request.HttpMethod, request.Url?.AbsolutePath ?? "/", body, startPath);
+            else
+            {
+                if (request.HasEntityBody)
+                {
+                    using var ms = new MemoryStream();
+                    var buffer = new byte[81920];
+                    int read;
+                    while ((read = request.InputStream.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        ms.Write(buffer, 0, read);
+                        if (ms.Length > MaxBodyBytes) break;
+                    }
+                    body = Encoding.UTF8.GetString(ms.ToArray());
+                }
+                (status, contentType, payload) = Handle(
+                    request.HttpMethod, request.Url?.PathAndQuery ?? "/", body, startPath,
+                    token, request.Headers["X-ChatBridge-Token"],
+                    request.Headers["Host"], request.Headers["Origin"],
+                    request.ContentType, port);
+            }
             var bytes = Encoding.UTF8.GetBytes(payload);
             context.Response.StatusCode = status;
             context.Response.ContentType = contentType;
@@ -92,16 +115,47 @@ public static class Ui
 
     /// <summary>Pure request handler, exercised by selftest without a socket.</summary>
     public static (int Status, string ContentType, string Payload) Handle(
-        string method, string path, string body, string startPath)
+        string method, string path, string body, string startPath, string token,
+        string? providedToken = null, string? host = null, string? origin = null,
+        string? contentType = null, int port = 5317)
     {
         try
         {
+            var queryIndex = path.IndexOf('?');
+            var query = queryIndex >= 0 ? path[(queryIndex + 1)..] : "";
+            if (queryIndex >= 0) path = path[..queryIndex];
+
+            if (host is not null
+                && !string.Equals(host, $"127.0.0.1:{port}", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(host, $"localhost:{port}", StringComparison.OrdinalIgnoreCase))
+                return Forbidden("bad Host");
+            if (origin is not null && host is not null
+                && !string.Equals(origin, $"http://{host}", StringComparison.OrdinalIgnoreCase))
+                return Forbidden("bad Origin");
+
             if (method == "GET" && path == "/")
+            {
+                var queryToken = query.Split('&')
+                    .Select(part => part.Split('=', 2))
+                    .Where(part => part.Length == 2 && part[0] == "token")
+                    .Select(part => Uri.UnescapeDataString(part[1]))
+                    .FirstOrDefault();
+                if (!TokenEquals(queryToken, token))
+                    return Forbidden("missing or bad token; open the link printed in the console");
                 return (200, "text/html; charset=utf-8",
-                    Page.Replace("__START_PATH__", JsonEncoded(startPath)));
+                    Page.Replace("__START_PATH__", JsonEncoded(startPath))
+                        .Replace("__TOKEN__", token));
+            }
 
             if (method != "POST")
                 return (404, "application/json; charset=utf-8", Json(new { error = "not found" }));
+            if (body.Length > MaxBodyBytes)
+                return (413, "application/json; charset=utf-8", Json(new { error = "request body too large" }));
+            if (contentType is null
+                || !contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+                return (415, "application/json; charset=utf-8", Json(new { error = "expected application/json" }));
+            if (!TokenEquals(providedToken, token))
+                return Forbidden("missing or bad token");
 
             using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
             var root = doc.RootElement;
@@ -149,12 +203,20 @@ public static class Ui
                 case "/api/preview":
                 {
                     var plan = PlanFrom(project, root);
-                    return Ok(new { changes = plan.Select(Describe).ToList() });
+                    return Ok(new
+                    {
+                        changes = plan.Select(Describe).ToList(),
+                        previewHash = PreviewHash(project, GetString(root, "response") ?? ""),
+                    });
                 }
                 case "/api/apply":
                 {
                     if (!GetBool(root, "confirm"))
                         throw new BridgeException("Apply needs explicit confirmation.");
+                    var expectedHash = PreviewHash(project, GetString(root, "response") ?? "");
+                    if (!TokenEquals(GetString(root, "previewHash"), expectedHash))
+                        throw new BridgeException(
+                            "Reply changed after preview (or no preview was taken). Preview again, then apply.");
                     var plan = PlanFrom(project, root);
                     var backup = Patcher.Apply(project, plan);
                     var log = new StringBuilder();
@@ -194,18 +256,28 @@ public static class Ui
 
     private static object Describe(PlannedChange change)
     {
-        var oldLines = (change.OriginalContent ?? "").Split('\n');
-        var newLines = change.NewContent.Split('\n');
-        var oldSet = new HashSet<string>(oldLines);
-        var newSet = new HashSet<string>(newLines);
+        var diff = Patcher.DiffLines(change.OriginalContent, change.NewContent);
         return new
         {
             path = change.RelativePath,
             kind = change.IsCreate ? "CREATE" : "MODIFY",
-            removed = oldLines.Where(l => !newSet.Contains(l)).Take(60).ToList(),
-            added = newLines.Where(l => !oldSet.Contains(l)).Take(60).ToList(),
+            removed = diff.Where(d => d.Kind == '-').Select(d => d.Line).Take(200).ToList(),
+            added = diff.Where(d => d.Kind == '+').Select(d => d.Line).Take(200).ToList(),
+            truncated = Math.Max(0, diff.Count - 200),
         };
     }
+
+    private static string PreviewHash(string project, string response) =>
+        Convert.ToHexString(SHA256.HashData(
+            Encoding.UTF8.GetBytes(project + "\n" + response))).ToLowerInvariant();
+
+    private static bool TokenEquals(string? provided, string expected) =>
+        provided is not null
+        && CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(provided), Encoding.UTF8.GetBytes(expected));
+
+    private static (int, string, string) Forbidden(string message) =>
+        (403, "application/json; charset=utf-8", Json(new { error = message }));
 
     private static int RunCapture(string command, string workingDirectory, StringBuilder log)
     {
@@ -324,7 +396,7 @@ public static class Ui
           <section class="card">
             <h2><span class="step">۳</span>پاسخ چت‌بات</h2>
             <label>پاسخ کامل چت‌بات را اینجا پیست کن</label>
-            <textarea id="reply" placeholder="<<<FILE Models/Comment.cs>>> ..."></textarea>
+            <textarea id="reply" oninput="previewHash='';$('diff').innerHTML='';" placeholder="<<<FILE Models/Comment.cs>>> ..."></textarea>
             <button class="secondary" onclick="preview()">پیش‌نمایش تغییرات</button>
             <div id="diff"></div>
           </section>
@@ -340,9 +412,11 @@ public static class Ui
         </main>
         <script>
           let allFiles = [];
+          let previewHash = '';
+          const TOKEN = '__TOKEN__';
           const $ = id => document.getElementById(id);
           async function api(url, data) {
-            const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data)});
+            const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json','X-ChatBridge-Token':TOKEN}, body: JSON.stringify(data)});
             const j = await r.json();
             if (!r.ok) throw new Error(j.error || r.status);
             return j;
@@ -383,20 +457,23 @@ public static class Ui
           async function preview(){
             try{
               const j = await api('/api/preview', {path:$('path').value, response:$('reply').value});
+              previewHash = j.previewHash;
               $('diff').innerHTML = j.changes.map(c =>
                 '<pre><b>' + c.kind + ' ' + c.path + '</b>\n' +
                 c.removed.map(l=>'<span class="del">- ' + escapeHtml(l) + '</span>').join('\n') +
                 (c.removed.length && c.added.length ? '\n' : '') +
                 c.added.map(l=>'<span class="add">+ ' + escapeHtml(l) + '</span>').join('\n') +
+                (c.truncated ? '\n<span class="muted">… و ' + c.truncated + ' خط تغییرکردهٔ دیگر</span>' : '') +
                 '</pre>').join('');
             }catch(e){ showError(e); }
           }
           function escapeHtml(s){ return s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
           async function applyPatch(){
+            if (!previewHash) { alert('اول «پیش‌نمایش تغییرات» را بزن و Diff را ببین، بعد اعمال کن.'); return; }
             if (!confirm('تغییرات پیش‌نمایش‌شده اعمال شود؟ از فایل‌های قبلی پشتیبان گرفته می‌شود.')) return;
             try{
               const j = await api('/api/apply', {path:$('path').value, response:$('reply').value,
-                confirm:true, build:$('build').checked, test:$('test').checked});
+                confirm:true, previewHash, build:$('build').checked, test:$('test').checked});
               $('log').textContent = j.log;
             }catch(e){ showError(e); }
           }

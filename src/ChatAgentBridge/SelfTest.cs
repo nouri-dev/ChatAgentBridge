@@ -91,23 +91,76 @@ public static class SelfTest
                 Patcher.Plan(root, Patcher.Parse(
                     "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\nnot present\n<<<REPLACE>>>\nx\n<<<END>>>\n"))));
 
-            var uiPage = Ui.Handle("GET", "/", "", root);
-            Check("ui page renders", uiPage.Status == 200 && uiPage.Payload.Contains("Chat"));
-            var uiScan = Ui.Handle("POST", "/api/scan", "{\"path\":" + System.Text.Json.JsonSerializer.Serialize(root) + "}", root);
+            const string uiToken = "test-token";
+            string UiBody(object value) => System.Text.Json.JsonSerializer.Serialize(value);
+            (int Status, string ContentType, string Payload) UiPost(
+                string path, string body, string? token = uiToken,
+                string? origin = null, string? contentType = "application/json") =>
+                Ui.Handle("POST", path, body, root, uiToken, token,
+                    "127.0.0.1:5317", origin, contentType);
+
+            var uiPage = Ui.Handle("GET", "/?token=" + uiToken, "", root, uiToken,
+                host: "127.0.0.1:5317");
+            Check("ui page renders with token",
+                uiPage.Status == 200 && uiPage.Payload.Contains("Chat")
+                && uiPage.Payload.Contains(uiToken));
+            Check("ui page refuses without token",
+                Ui.Handle("GET", "/", "", root, uiToken, host: "127.0.0.1:5317").Status == 403);
+            var uiScan = UiPost("/api/scan", UiBody(new { path = root }));
             Check("ui scan lists files without secrets",
                 uiScan.Status == 200 && uiScan.Payload.Contains("Comment.cs")
                 && !uiScan.Payload.Contains("appsettings"));
-            var uiPreview = Ui.Handle("POST", "/api/preview",
-                System.Text.Json.JsonSerializer.Serialize(new
-                {
-                    path = root,
-                    response = "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\n    public int Id { get; set; }\n<<<REPLACE>>>\n    public int Id { get; set; }\n    public bool Approved { get; set; }\n<<<END>>>\n",
-                }), root);
-            Check("ui preview shows diff",
-                uiPreview.Status == 200 && uiPreview.Payload.Contains("Approved"));
-            var uiApplyNoConfirm = Ui.Handle("POST", "/api/apply",
-                System.Text.Json.JsonSerializer.Serialize(new { path = root, response = "x" }), root);
+            Check("ui api refuses without token",
+                UiPost("/api/scan", UiBody(new { path = root }), token: null).Status == 403);
+            Check("ui api refuses bad Origin",
+                UiPost("/api/scan", UiBody(new { path = root }),
+                    origin: "https://evil.example").Status == 403);
+            Check("ui api refuses non-json body",
+                UiPost("/api/scan", "path=x", contentType: "text/plain").Status == 415);
+            var previewReply =
+                "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\n    public int Id { get; set; }\n<<<REPLACE>>>\n    public int Id { get; set; }\n    public bool Approved { get; set; }\n<<<END>>>\n";
+            var uiPreview = UiPost("/api/preview", UiBody(new { path = root, response = previewReply }));
+            Check("ui preview shows diff and hash",
+                uiPreview.Status == 200 && uiPreview.Payload.Contains("Approved")
+                && uiPreview.Payload.Contains("previewHash"));
+            var uiApplyNoConfirm = UiPost("/api/apply", UiBody(new { path = root, response = "x" }));
             Check("ui apply refuses without confirmation", uiApplyNoConfirm.Status == 400);
+            var uiApplyBadHash = UiPost("/api/apply",
+                UiBody(new { path = root, response = previewReply, confirm = true, previewHash = "bad" }));
+            Check("ui apply refuses preview-hash mismatch", uiApplyBadHash.Status == 400
+                && !File.ReadAllText(Path.Combine(root, "Models", "Comment.cs")).Contains("Approved"));
+
+            Check("diff shows duplicate-line removal",
+                Patcher.DiffLines("a\nx\nx\nb\n", "a\nx\nb\n")
+                    .Count(d => d.Kind == '-' && d.Line == "x") == 1);
+
+            var twoPatches = Patcher.Plan(root, Patcher.Parse(
+                "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\n    public int Id { get; set; }\n<<<REPLACE>>>\n    public int Id { get; set; }\n    public bool Approved { get; set; }\n<<<END>>>\n" +
+                "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\n    public string Text { get; set; } = \"\";\n<<<REPLACE>>>\n    public string Text { get; set; } = \"\";\n    public bool Reviewed { get; set; }\n<<<END>>>\n"));
+            Patcher.Apply(root, twoPatches);
+            var commentAfter = File.ReadAllText(Path.Combine(root, "Models", "Comment.cs"));
+            Check("two patches to same file both apply",
+                commentAfter.Contains("Approved") && commentAfter.Contains("Reviewed"));
+
+            File.WriteAllText(Path.Combine(root, "Models", "Crlf.cs"),
+                "class Crlf\r\n{\r\n    int X;\r\n}\r\n");
+            Patcher.Apply(root, Patcher.Plan(root, Patcher.Parse(
+                "<<<FILE Models/Crlf.cs>>>\n<<<SEARCH>>>\n    int X;\n<<<REPLACE>>>\n    int Y;\n<<<END>>>\n")));
+            var crlfRaw = File.ReadAllText(Path.Combine(root, "Models", "Crlf.cs"));
+            Check("CRLF newlines are preserved",
+                crlfRaw.Contains("int Y;") && crlfRaw.Contains("\r\n")
+                && !crlfRaw.Replace("\r\n", "").Contains("\n"));
+
+            File.WriteAllText(Path.Combine(root, "A.txt"), "old\n");
+            File.WriteAllText(Path.Combine(root, "blocker"), "not a folder\n");
+            var rollbackPlan = new List<PlannedChange>
+            {
+                new("A.txt", Path.Combine(root, "A.txt"), "old\n", "new\n", false, "old\n", "\n"),
+                new("blocker/B.txt", Path.Combine(root, "blocker", "B.txt"), null, "x\n", true),
+            };
+            Check("rollback restores first file when second write fails",
+                Throws(() => Patcher.Apply(root, rollbackPlan))
+                && File.ReadAllText(Path.Combine(root, "A.txt")) == "old\n");
 
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
