@@ -263,6 +263,12 @@ public static class Ui
                     var result = AutoFill.Convert(project, config, response);
                     return Ok(new { patch = result.Patch, notes = result.Notes });
                 }
+                case "/api/stitch":
+                {
+                    var response = GetString(root, "response") ?? "";
+                    var result = Stitcher.Stitch(project, response);
+                    return Ok(new { reply = result.Reply, notes = result.Notes, holePack = result.HolePack });
+                }
                 case "/api/search":
                 {
                     var q = GetString(root, "q") ?? "";
@@ -784,6 +790,7 @@ public static class Ui
             <textarea id="reply" oninput="previewHash='';$('diff').innerHTML='';" placeholder="<<<FILE Models/Comment.cs>>> ..."></textarea>
             <button class="secondary" onclick="preview()">پیش‌نمایش تغییرات</button>
             <button class="secondary" onclick="autoFill()">تبدیل خودکار پاسخ متنی به Patch</button>
+            <button class="secondary" onclick="stitchHoles()">دوخت جای خالی‌های پاسخ</button>
             <div class="muted" id="autoFillNotes"></div>
             <div id="replyWarnings"></div>
             <div id="diff"></div>
@@ -1090,6 +1097,14 @@ public static class Ui
               const j = await api('/api/autofill', {path:$('path').value, response:$('reply').value});
               $('autoFillNotes').innerHTML = (j.notes||[]).map(escapeHtml).join('<br>');
               if (j.patch) { $('reply').value = j.patch; preview(); }
+            }catch(e){ showError(e); }
+          }
+          async function stitchHoles(){
+            try{
+              const j = await api('/api/stitch', {path:$('path').value, response:$('reply').value});
+              $('autoFillNotes').innerHTML = (j.notes||[]).map(escapeHtml).join('<br>');
+              if (j.holePack) { $('packText').value = j.holePack; }
+              if (j.reply) { $('reply').value = j.reply; preview(); }
             }catch(e){ showError(e); }
           }
           async function preview(){

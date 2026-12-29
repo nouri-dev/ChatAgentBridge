@@ -726,6 +726,13 @@ public static class SelfTest
                 !Scanner.ContainsSecret("user.Password = model.Password;"));
             Check("secret values are redacted from logs",
                 !Scanner.RedactSecrets("Password=\"hunter2secret\"").Contains("hunter2secret"));
+            var holeReply = "<<<FULLFILE Models/Comment.cs>>>\n" +
+                "namespace Demo.Models;\n// ... existing code ...\n" +
+                "    public string Text { get; set; } = \"\";\n<<<END>>>\n";
+            var stitched = Stitcher.Stitch(root, holeReply);
+            Check("hole stitcher fills from disk between anchors",
+                stitched.Reply.Contains("public class Comment")
+                && !stitched.Reply.Contains("existing code"));
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
                 && Util.EstimateTokens("") == 0);
