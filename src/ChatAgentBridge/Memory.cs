@@ -2,6 +2,15 @@ using System.Text.Json;
 
 namespace ChatAgentBridge;
 
+/// <summary>One process-wide lock for every .chatbridge write (config,
+/// history, decisions, errors, dossiers, error state, recent projects).
+/// The UI serves requests on the thread pool; without this, two quick
+/// clicks could interleave appends and lose entries to IOException.</summary>
+public static class ChatBridgeLock
+{
+    public static readonly object Gate = new();
+}
+
 /// <summary>Projects the user worked on recently, so the path never has to be
 /// typed twice. Stored as JSON in the user profile
 /// (%APPDATA%/ChatAgentBridge/projects.json on Windows), never in a project.
@@ -50,6 +59,8 @@ public static class RecentProjects
     /// <summary>Remember a project: most recent first, no duplicates, capped.</summary>
     public static List<Entry> Register(string projectPath)
     {
+        lock (ChatBridgeLock.Gate)
+        {
         var full = Path.GetFullPath(projectPath);
         var name = Path.GetFileName(full.TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
@@ -72,6 +83,7 @@ public static class RecentProjects
             // Registry is a convenience only; never fail the real command.
         }
         return entries;
+        }
     }
 }
 
@@ -104,11 +116,14 @@ public static class ProjectMemory
     /// <summary>Create the memory files if missing; never overwrite.</summary>
     public static void EnsureTemplates(string root)
     {
+        lock (ChatBridgeLock.Gate)
+        {
         Directory.CreateDirectory(Path.Combine(root, ".chatbridge"));
         if (!File.Exists(DecisionsPath(root)))
             File.WriteAllText(DecisionsPath(root), DecisionsTemplate + "\n");
         if (!File.Exists(HistoryPath(root)))
             File.WriteAllText(HistoryPath(root), HistoryTemplate + "\n");
+        }
     }
 
     /// <summary>Real content of a memory file, or null when it is missing or
@@ -153,9 +168,12 @@ public static class ProjectMemory
         var clean = OneLine(text);
         if (clean.Length == 0)
             throw new BridgeException("متن تصمیم خالی است.");
-        EnsureTemplates(root);
-        File.AppendAllText(DecisionsPath(root),
-            $"- **{DateTime.Now:yyyy-MM-dd HH:mm}** — {clean}\n");
+        lock (ChatBridgeLock.Gate)
+        {
+            EnsureTemplates(root);
+            File.AppendAllText(DecisionsPath(root),
+                $"- **{DateTime.Now:yyyy-MM-dd HH:mm}** — {clean}\n");
+        }
     }
 
     /// <summary>Log one applied patch. Called for success and for
@@ -164,6 +182,8 @@ public static class ProjectMemory
         string root, string? task, IEnumerable<string> changedFiles, string result,
         string? mode = null)
     {
+        lock (ChatBridgeLock.Gate)
+        {
         EnsureTemplates(root);
         var entry =
             $"\n## {DateTime.Now:yyyy-MM-dd HH:mm} — {OneLine(result)}\n" +
@@ -172,6 +192,7 @@ public static class ProjectMemory
             $"- فایل‌ها: {string.Join(", ", changedFiles)}\n" +
             $"- نتیجهٔ Build/Test: {OneLine(result)}\n";
         File.AppendAllText(HistoryPath(root), entry);
+        }
     }
 
     private static string OneLine(string text)

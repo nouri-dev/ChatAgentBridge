@@ -287,6 +287,7 @@ public static class Ui
                             changes = plan.Select(Describe).ToList(),
                             previewHash = PreviewHash(project, response, plan),
                             warnings = check.Warnings,
+                            canForce = check.CanForce,
                             continueMessage = check.ContinueMessage,
                         });
                     }
@@ -299,6 +300,7 @@ public static class Ui
                             changes = new List<object>(),
                             previewHash = "",
                             warnings = check.Warnings,
+                            canForce = check.CanForce,
                             continueMessage = check.ContinueMessage,
                         });
                     }
@@ -307,6 +309,13 @@ public static class Ui
                 {
                     if (!GetBool(root, "confirm"))
                         throw new BridgeException("Apply needs explicit confirmation.");
+                    var replyCheck = MessageFlow.CheckReply(
+                        GetString(root, "response") ?? "");
+                    if (!replyCheck.IsComplete
+                        && !(replyCheck.CanForce && GetBool(root, "forceWarnings")))
+                        throw new BridgeException(replyCheck.CanForce
+                            ? "پاسخ هشدار دارد؛ اگر مطمئنی، گزینهٔ «با وجود هشدار اعمال کن» را بزن."
+                            : "پاسخ چت‌بات ناقص است و اعمال نشد؛ پیام ادامه را برایش بفرست.");
                     var plan = PlanFrom(project, root);
                     var expectedHash = PreviewHash(project, GetString(root, "response") ?? "", plan);
                     var provided = GetString(root, "previewHash") ?? "";
@@ -330,13 +339,13 @@ public static class Ui
                     if (GetBool(root, "build") && config.Build is not null)
                     {
                         ranAny = true;
-                        exit = RunCapture(config.Build, project, log);
+                        exit = RunLogged(config.Build, project, log, config.TimeoutSeconds);
                         if (exit != 0) { failedCommand = config.Build; failedKind = "build"; }
                     }
                     if (exit == 0 && GetBool(root, "test") && config.Test is not null)
                     {
                         ranAny = true;
-                        exit = RunCapture(config.Test, project, log);
+                        exit = RunLogged(config.Test, project, log, config.TimeoutSeconds);
                         if (exit != 0) { failedCommand = config.Test; failedKind = "test"; }
                     }
                     log.AppendLine(exit == 0 ? "Done." : $"Command failed with exit code {exit}.");
@@ -537,36 +546,14 @@ public static class Ui
     private static (int, string, string) Forbidden(string message) =>
         (403, "application/json; charset=utf-8", Json(new { error = message }));
 
-    private static int RunCapture(string command, string workingDirectory, StringBuilder log)
+    private static int RunLogged(
+        string command, string workingDirectory, StringBuilder log, int timeoutSeconds)
     {
         log.AppendLine($"> {command}");
-        var psi = new ProcessStartInfo
-        {
-            WorkingDirectory = workingDirectory,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        if (OperatingSystem.IsWindows())
-        {
-            psi.FileName = "cmd.exe";
-            psi.ArgumentList.Add("/c");
-            psi.ArgumentList.Add(command);
-        }
-        else
-        {
-            psi.FileName = "/bin/sh";
-            psi.ArgumentList.Add("-c");
-            psi.ArgumentList.Add(command);
-        }
-        using var process = Process.Start(psi)
-            ?? throw new BridgeException($"Could not start: {command}");
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        process.WaitForExit();
-        log.Append(stdout.GetAwaiter().GetResult());
-        log.Append(stderr.GetAwaiter().GetResult());
-        return process.ExitCode;
+        var exit = Util.RunShellCapture(command, workingDirectory, out var output,
+            timeoutSeconds, echo: false);
+        log.Append(output);
+        return exit;
     }
 
     private static (int, string, string) Ok(object value) =>
@@ -586,8 +573,13 @@ public static class Ui
 
     private static string Json(object value) => JsonSerializer.Serialize(value, JsonOptions);
 
+    // The start path lands inside an HTML attribute/script context:
+    // escape anything that could break out of it (</script>, U+2028/29).
     private static string JsonEncoded(string value) =>
-        JsonSerializer.Serialize(value)[1..^1];
+        JsonSerializer.Serialize(value)[1..^1]
+            .Replace("<", "\\u003c").Replace(">", "\\u003e")
+            .Replace("&", "\\u0026")
+            .Replace("\u2028", "\\u2028").Replace("\u2029", "\\u2029");
 
     private static string? GetString(JsonElement root, string name) =>
         root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
@@ -733,6 +725,7 @@ public static class Ui
             <h2 style="margin-top:18px"><span class="step">۴</span>اعمال</h2>
             <label><input type="checkbox" id="build" checked> بعد از اعمال Build بگیر</label>
             <label><input type="checkbox" id="test" checked> تست‌ها را اجرا کن</label>
+            <label id="forceWarningsLabel" style="display:none"><input type="checkbox" id="forceWarnings"> با وجود هشدار اعمال کن</label>
             <button onclick="applyPatch()">تأیید و اعمال تغییرات</button>
             <button class="secondary" onclick="restore()">برگرداندن آخرین پشتیبان</button>
             <button class="secondary" id="copyError" style="display:none" onclick="copyErrorPack()">کپی بستهٔ خطا برای چت‌بات</button>
@@ -940,6 +933,8 @@ public static class Ui
               const j = await api('/api/preview', {path:$('path').value, response:$('reply').value});
               previewHash = j.previewHash;
               continueMessage = j.continueMessage || '';
+              $('forceWarningsLabel').style.display = j.canForce ? '' : 'none';
+              if (!j.canForce) $('forceWarnings').checked = false;
               $('replyWarnings').innerHTML = (j.warnings && j.warnings.length)
                 ? '<p class="del">' + j.warnings.map(escapeHtml).join('<br>') + '</p>' +
                   '<button class="secondary" onclick="copyContinueMessage()">کپی پیام ادامه برای چت‌بات</button>'
@@ -959,7 +954,7 @@ public static class Ui
             if (!confirm('تغییرات پیش‌نمایش‌شده اعمال شود؟ از فایل‌های قبلی پشتیبان گرفته می‌شود.')) return;
             try{
               const j = await api('/api/apply', {path:$('path').value, response:$('reply').value,
-                confirm:true, previewHash, task:$('task').value, mode:$('mode').value, dossierId, build:$('build').checked, test:$('test').checked});
+                confirm:true, previewHash, task:$('task').value, mode:$('mode').value, dossierId, build:$('build').checked, test:$('test').checked, forceWarnings:$('forceWarnings').checked});
               $('log').textContent = j.log;
               errorPack = j.errorPack || '';
               $('copyError').style.display = errorPack ? '' : 'none';

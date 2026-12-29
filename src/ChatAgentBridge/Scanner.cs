@@ -42,9 +42,22 @@ public static class Scanner
 
     // Content that marks a file as containing a credential. Such files are
     // excluded from packs entirely; the pattern is never printed back.
+    // Values are required (a bare variable name like `apiKey = GetKey()`
+    // is ordinary code, not a secret): quoted literals or digit-bearing
+    // tokens only for the generic key patterns.
     private static readonly Regex SecretContent = new(
-        @"(BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|Password\s*=\s*[^;\s""']{4,}|Pwd\s*=\s*[^;\s""']{4,})",
-        RegexOptions.Compiled);
+        @"(BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY" +
+        @"|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}" +
+        @"|AKIA[0-9A-Z]{16}" +
+        @"|Password\s*=\s*[^;\s""']{4,}|Pwd\s*=\s*[^;\s""']{4,}" +
+        @"|Bearer\s+[A-Za-z0-9._~+/=-]{16,}" +
+        @"|client_secret\s*[:=]\s*[""'][^""'\s]{8,}[""']" +
+        @"|client_secret\s*[:=]\s*[A-Za-z0-9_-]*\d[A-Za-z0-9_-]{7,}" +
+        @"|api[_-]?key\s*[:=]\s*[""'][A-Za-z0-9._-]{12,}[""']" +
+        @"|api[_-]?key\s*[:=]\s*[A-Za-z0-9_-]*\d[A-Za-z0-9_-]{11,}" +
+        @"|(Server|Data Source)\s*=[^;\n]+;[^\n]*(User Id|Uid)\s*=\s*[^;\s]+;" +
+        @"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public static bool IsSecretPath(string relativePath)
     {

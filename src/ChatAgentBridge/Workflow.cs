@@ -99,9 +99,14 @@ public static class MessageFlow
         return parts;
     }
 
-    public sealed record ReplyCheck(List<string> Warnings, string? ContinueMessage)
+    /// <summary>Warnings split in two: structural (unclosed block,
+    /// missing SEARCH/REPLACE, no blocks — apply is always refused) and
+    /// soft (lazy placeholder — the user may consciously force-apply).</summary>
+    public sealed record ReplyCheck(
+        List<string> Warnings, string? ContinueMessage, bool HasStructural = false)
     {
         public bool IsComplete => Warnings.Count == 0;
+        public bool CanForce => Warnings.Count > 0 && !HasStructural;
     }
 
     private static readonly Regex BlockStart = new(
@@ -113,9 +118,19 @@ public static class MessageFlow
         @"بقیه[ٔ ]*(کد|فایل)?[^\n]{0,20}بدون تغییر|بدون تغییر باقی|rest (of the (code|file) )?(remains |stays )?unchanged|unchanged rest|existing code (remains|unchanged)|\.\.\.\s*(rest|remaining|بقیه)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private static readonly Regex PlaceholderLine = new(
-        @"^\s*(//|#|/\*|<!--)?\s*(\.\.\.|…)\s*(\*/|-->)?\s*$",
-        RegexOptions.Compiled | RegexOptions.Multiline);
+    /// <summary>A bare "..." / "…" line standing alone as code. Lines
+    /// inside comments or strings (// ..., # ..., "text ...") are real
+    /// content, not placeholders, and must not block the reply.</summary>
+    private static bool HasPlaceholderLine(string body)
+    {
+        foreach (var raw in body.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line is not ("..." or "…")) continue;
+            return true;
+        }
+        return false;
+    }
 
     /// <summary>Detect a reply cut off mid-patch: unclosed block, FILE block
     /// without SEARCH/REPLACE, or no patch blocks at all.</summary>
@@ -123,9 +138,11 @@ public static class MessageFlow
     {
         var text = Util.NormalizeNewlines(response ?? "");
         var warnings = new List<string>();
+        var structural = false;
         var starts = BlockStart.Matches(text);
         if (starts.Count == 0)
         {
+            structural = true;
             warnings.Add("هیچ بلوک Patch در پاسخ پیدا نشد؛ شاید پاسخ ناقص است یا چت‌بات قالب را رعایت نکرده است.");
         }
         else
@@ -137,10 +154,16 @@ public static class MessageFlow
                 var body = text[from..to];
                 var path = starts[i].Groups[2].Value.Trim();
                 if (!body.Contains("<<<END>>>"))
+                {
+                    structural = true;
                     warnings.Add($"بلوک {path} بسته نشده است (<<<END>>> ندارد)؛ پاسخ وسط کار قطع شده است.");
+                }
                 else if (starts[i].Groups[1].Value == "FILE"
                          && (!body.Contains("<<<SEARCH>>>") || !body.Contains("<<<REPLACE>>>")))
+                {
+                    structural = true;
                     warnings.Add($"بلوک {path} بخش SEARCH یا REPLACE ندارد؛ پاسخ ناقص است.");
+                }
             }
             // Lazy placeholders inside a block mean missing code.
             var lazy = LazyReply.IsMatch(text)
@@ -149,17 +172,20 @@ public static class MessageFlow
                     var from = s.Index + s.Length;
                     var end = text.IndexOf("<<<END>>>", from, StringComparison.Ordinal);
                     var body = end > from ? text[from..end] : "";
-                    return PlaceholderLine.IsMatch(body);
+                    return HasPlaceholderLine(body);
                 });
             if (lazy)
                 warnings.Add("پاسخ تنبل است: چت‌بات بخشی از کد را با «بقیه بدون تغییر» یا «...» رد کرده؛ فایل کامل لازم است.");
             var lastStart = starts[^1].Index;
             var lastEnd = text.LastIndexOf("<<<END>>>", StringComparison.Ordinal);
             if (lastEnd < lastStart && warnings.Count == 0)
+            {
+                structural = true;
                 warnings.Add("آخرین بلوک پاسخ ناتمام مانده است؛ پاسخ قطع شده است.");
+            }
         }
 
-        if (warnings.Count == 0) return new ReplyCheck(warnings, null);
+        if (warnings.Count == 0) return new ReplyCheck(warnings, null, structural);
         var tail = text.TrimEnd();
         if (tail.Length > 200) tail = tail[^200..];
         var lazyMessage = warnings.Any(w => w.Contains("تنبل"))
@@ -172,7 +198,7 @@ public static class MessageFlow
             "بلوک‌های Patch را با همان قالب <<<FILE ...>>> / <<<SEARCH>>> / " +
             "<<<REPLACE>>> / <<<END>>> کامل کن؛ بخش‌های قبلی را تکرار نکن.\n" +
             "آخرین قسمت پاسخت این بود:\n```\n" + tail + "\n```";
-        return new ReplyCheck(warnings, continueMessage);
+        return new ReplyCheck(warnings, continueMessage, structural);
     }
 }
 
@@ -202,6 +228,8 @@ public static class TaskDossier
         IEnumerable<string> selectedFiles, int budget, string pack,
         string? profile = null, string? format = null)
     {
+        lock (ChatBridgeLock.Gate)
+        {
         var slug = Slug(task);
         var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
         var id = $"{stamp}-{slug}";
@@ -223,6 +251,7 @@ public static class TaskDossier
             string.Join("\n", selectedFiles.Select(f => $"  - {f}")) + "\n");
         File.WriteAllText(Path.Combine(dir, "pack.md"), pack);
         return id;
+        }
     }
 
     /// <summary>Resolve a dossier by id or path; null id means the latest.</summary>
@@ -245,6 +274,8 @@ public static class TaskDossier
         string root, string? idOrPath, string response,
         List<PlannedChange> plan, string result, string? backup)
     {
+        lock (ChatBridgeLock.Gate)
+        {
         var dir = ResolveDir(root, idOrPath);
         if (dir is null) return;
         File.WriteAllText(Path.Combine(dir, "reply.md"), response);
@@ -260,6 +291,7 @@ public static class TaskDossier
         File.WriteAllText(Path.Combine(dir, "result.md"),
             $"# نتیجه\n\n- {result}\n- تاریخ: {DateTime.Now:yyyy-MM-dd HH:mm}\n" +
             (backup is null ? "" : $"- پشتیبان: {backup}\n"));
+        }
     }
 
     /// <summary>Record one apply attempt in the dossier; returns the
@@ -267,6 +299,8 @@ public static class TaskDossier
     /// the task" warning after repeated failures).</summary>
     public static int RecordAttempt(string root, string? idOrPath, bool success)
     {
+        lock (ChatBridgeLock.Gate)
+        {
         var dir = ResolveDir(root, idOrPath);
         if (dir is null) return 0;
         try
@@ -279,6 +313,7 @@ public static class TaskDossier
             // Attempt log must never break apply.
         }
         return AttemptCount(dir);
+        }
     }
 
     public static int AttemptCount(string dossierDir)
@@ -297,6 +332,7 @@ public static class TaskDossier
     public static void AppendError(
         string root, string category, string detail, IEnumerable<string>? files = null)
     {
+        lock (ChatBridgeLock.Gate)
         try
         {
             Directory.CreateDirectory(Path.Combine(root, ".chatbridge"));

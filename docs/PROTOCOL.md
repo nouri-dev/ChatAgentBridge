@@ -22,6 +22,10 @@ Rules enforced by the bridge before anything is written:
 - Secret-looking files (`appsettings*.json`, `.env`, `*.pem`, ...) cannot be patched.
 - A replacement containing a secret-looking value is refused.
 - All blocks are validated first; one bad block rejects everything.
+- Exactly one framing newline is stripped from each side of
+  SEARCH/REPLACE; intentional blank lines at the edge are content.
+- CREATE/FULLFILE content keeps its trailing newline as sent; no extra
+  blank line is appended.
 
 ## Create a new file
 
@@ -42,10 +46,13 @@ complete file content, every line
 ```
 
 Used when patch blocks keep failing. The content must be the complete
-file: placeholders such as `...`, "rest unchanged" or
-«بقیه کد بدون تغییر» are detected as an incomplete ("lazy") reply and
-refused, with a ready message asking for the full file. All other safety
-rules (relative path, no secrets, backup, preview) apply as usual.
+file: a bare `...` line, "rest unchanged" or «بقیه کد بدون تغییر» is
+detected as a "lazy" reply and refused by default, with a ready message
+asking for the full file. (`...` inside a comment or string is ordinary
+content and does not trigger this.) The user may consciously override a
+lazy warning (`--force-warnings` / the UI checkbox); structural damage
+(unclosed block, missing SEARCH/REPLACE) can never be forced. All other
+safety rules (relative path, no secrets, backup, preview) apply as usual.
 
 ## Safety
 

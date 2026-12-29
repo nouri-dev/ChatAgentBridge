@@ -243,21 +243,47 @@ public sealed class MainForm : Form
                 "ChatAgentBridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
+    private static string? _devenvCache;
+    private static bool _devenvSearched;
+
+    /// <summary>Known Visual Studio install paths first, cached after the
+    /// first look. Never walks the whole VS tree on the UI thread.</summary>
     private static string? FindDevenv()
     {
+        if (_devenvSearched) return _devenvCache;
+        _devenvSearched = true;
         foreach (var root in new[]
                  {
                      Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                      Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
                  })
         {
+            if (string.IsNullOrEmpty(root)) continue;
             var vsRoot = Path.Combine(root, "Microsoft Visual Studio");
-            if (!Directory.Exists(vsRoot)) continue;
-            var found = Directory.EnumerateFiles(vsRoot, "devenv.exe",
-                SearchOption.AllDirectories).FirstOrDefault();
-            if (found is not null) return found;
+            foreach (var year in new[] { "2022", "2019", "2017" })
+            foreach (var edition in new[]
+                     { "Enterprise", "Professional", "Community", "BuildTools" })
+            {
+                var candidate = Path.Combine(vsRoot, year, edition,
+                    "Common7", "IDE", "devenv.exe");
+                if (File.Exists(candidate)) return _devenvCache = candidate;
+            }
+            // Bounded fallback for unexpected layouts: year/edition folders
+            // only, two levels, no recursive tree scan.
+            try
+            {
+                if (!Directory.Exists(vsRoot)) continue;
+                foreach (var yearDir in Directory.GetDirectories(vsRoot))
+                foreach (var editionDir in Directory.GetDirectories(yearDir))
+                {
+                    var candidate = Path.Combine(editionDir,
+                        "Common7", "IDE", "devenv.exe");
+                    if (File.Exists(candidate)) return _devenvCache = candidate;
+                }
+            }
+            catch { /* unreadable folder: VS button just falls back */ }
         }
-        return null;
+        return _devenvCache = null;
     }
 
     // ---- Clipboard patch detection ----------------------------------------

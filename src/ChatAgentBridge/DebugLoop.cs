@@ -8,10 +8,16 @@ namespace ChatAgentBridge;
 /// <summary>One structured build/test error parsed out of raw tool output.</summary>
 public sealed record BuildError(string Code, string File, int Line, int Column, string Message)
 {
-    /// <summary>Identity for comparison across attempts (line included: the
-    /// same code+message at a different line is a different error).</summary>
+    /// <summary>Identity for comparison across attempts. The line number
+    /// is deliberately NOT part of it: an edit above the error shifts the
+    /// line and must not turn one error into "fixed + new" noise. Numbers
+    /// inside the message are normalized for the same reason.</summary>
     public string Key =>
-        $"{Code}|{File.ToLowerInvariant()}|{Line}|{Message.Trim().ToLowerInvariant()}";
+        $"{Code}|{File.ToLowerInvariant()}|{NormalizeMessage(Message)}";
+
+    private static string NormalizeMessage(string message) =>
+        Regex.Replace(message.Trim().ToLowerInvariant(), @"\d+", "#")
+            .Replace("  ", " ");
 
     public override string ToString() =>
         $"{Code}  {File}{(Line > 0 ? $":{Line}" : "")}{(Column > 0 ? $":{Column}" : "")}  {Message}";
@@ -192,6 +198,8 @@ public static class ErrorTracker
     /// <summary>Compare a fresh failure with the stored one, then store it.</summary>
     public static ErrorComparison RecordFailure(string root, List<BuildError> current)
     {
+        lock (ChatBridgeLock.Gate)
+        {
         var state = Load(root);
         var comparison = Compare(state.Current, state.FixedHistory, current);
         var fixedHistory = state.FixedHistory
@@ -201,16 +209,20 @@ public static class ErrorTracker
             .TakeLast(200).ToList();
         Save(root, new State { Current = current, FixedHistory = fixedHistory });
         return comparison;
+        }
     }
 
     /// <summary>Build/test passed: everything outstanding counts as fixed.</summary>
     public static void RecordSuccess(string root)
     {
+        lock (ChatBridgeLock.Gate)
+        {
         var state = Load(root);
         if (state.Current.Count == 0) return;
         var fixedHistory = state.FixedHistory.Concat(state.Current)
             .GroupBy(e => e.Key).Select(g => g.First()).TakeLast(200).ToList();
         Save(root, new State { Current = [], FixedHistory = fixedHistory });
+        }
     }
 
     public static List<BuildError> LastErrors(string root) => Load(root).Current;

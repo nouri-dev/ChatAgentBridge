@@ -35,6 +35,7 @@ public static class Commands
               "mapTokens": 4000,
               "build": "dotnet build",
               "test": "dotnet test",
+              "timeoutSeconds": 600,
               "ignore": []
             }
             """);
@@ -563,13 +564,16 @@ public static class Commands
             Console.WriteLine("Dry run: nothing was changed.");
             return 0;
         }
-        if (!check.IsComplete)
+        if (!check.IsComplete && !(check.CanForce && a.Has("force-warnings")))
         {
             TaskDossier.AppendError(root, "incomplete",
                 string.Join(" ", check.Warnings), plan.Select(p => p.RelativePath));
-            throw new BridgeException(
-                "پاسخ چت‌بات ناقص است و اعمال نشد؛ پیام ادامه را برایش بفرست و پاسخ کامل را دوباره بده.");
+            throw new BridgeException(check.CanForce
+                ? "پاسخ هشدار دارد و اعمال نشد؛ اگر مطمئنی، با --force-warnings دوباره اجرا کن."
+                : "پاسخ چت‌بات ناقص است و اعمال نشد؛ پیام ادامه را برایش بفرست و پاسخ کامل را دوباره بده.");
         }
+        if (!check.IsComplete)
+            Console.WriteLine("هشدارها با --force-warnings نادیده گرفته شدند.");
 
         if (!a.Has("yes"))
         {
@@ -620,7 +624,7 @@ public static class Commands
 
         if (build is not null)
         {
-            var exit = Util.RunShellCapture(build, root, out var buildLog);
+            var exit = Util.RunShellCapture(build, root, out var buildLog, config.TimeoutSeconds);
             if (exit != 0)
             {
                 LogHistory($"ناموفق — Build شکست خورد (exit {exit})");
@@ -635,7 +639,7 @@ public static class Commands
         }
         if (test is not null)
         {
-            var exit = Util.RunShellCapture(test, root, out var testLog);
+            var exit = Util.RunShellCapture(test, root, out var testLog, config.TimeoutSeconds);
             if (exit != 0)
             {
                 LogHistory($"ناموفق — تست‌ها شکست خوردند (exit {exit})");
@@ -1003,24 +1007,42 @@ public static class Commands
         if (!File.Exists(manifest))
             throw new BridgeException($"Backup has no manifest: {chosen}");
 
-        foreach (var line in File.ReadAllLines(manifest).Where(l => l.Length > 0))
+        var failures = new List<string>();
+        foreach (var rawLine in File.ReadAllLines(manifest))
         {
+            var line = rawLine.TrimEnd('\r', '\n');
+            if (line.Trim().Length == 0) continue;
             var parts = line.Split('\t');
-            var rel = parts[0];
-            var existed = parts.Length > 1 && parts[1] == "existed";
-            var target = Util.ResolveInside(root, rel);
-            if (existed)
+            var rel = parts[0].Trim().Replace('\\', '/');
+            var existed = parts.Length > 1
+                && parts[1].Trim().Equals("existed", StringComparison.OrdinalIgnoreCase);
+            try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Copy(Path.Combine(chosen, rel), target, overwrite: true);
-                Console.WriteLine($"restored {rel}");
+                var target = Util.ResolveInside(root, rel);
+                if (existed)
+                {
+                    var backupFile = Path.Combine(chosen, rel);
+                    if (!File.Exists(backupFile))
+                        throw new BridgeException("backup file is missing");
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    File.Copy(backupFile, target, overwrite: true);
+                    Console.WriteLine($"restored {rel}");
+                }
+                else if (File.Exists(target))
+                {
+                    File.Delete(target);
+                    Console.WriteLine($"removed  {rel} (was created by the patch)");
+                }
             }
-            else if (File.Exists(target))
+            catch (Exception ex)
             {
-                File.Delete(target);
-                Console.WriteLine($"removed  {rel} (was created by the patch)");
+                failures.Add($"{rel}: {ex.Message}");
             }
         }
+        if (failures.Count > 0)
+            throw new BridgeException(
+                $"Restore was PARTIAL ({failures.Count} file(s) failed): " +
+                $"{string.Join("; ", failures)}. Backup kept at {chosen}.");
         Console.WriteLine($"Restored from {chosen}");
         return 0;
     }

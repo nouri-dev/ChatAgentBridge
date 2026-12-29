@@ -63,7 +63,7 @@ public static class Program
     private static void PrintHelp()
     {
         Console.WriteLine("""
-            ChatAgentBridge 0.8 - work agent-style with a cheap web chatbot
+            ChatAgentBridge 0.9 - work agent-style with a cheap web chatbot
 
             Usage:
               chatbridge init    [projectPath]
@@ -80,6 +80,7 @@ public static class Program
                                  [--dry-run] [--yes] [--task "what this was"]
                                  [--mode feature] [--task-dir <dossier-id>]
                                  [--build "dotnet build"] [--test "dotnet test"]
+                                 [--force-warnings]
               chatbridge continue [projectPath] [--out CONTINUE_PROJECT.md]
               chatbridge checkpoint [projectPath] [--out checkpoint.md]
               chatbridge map      [projectPath] [--out .chatbridge/codebase-map.md]
@@ -138,6 +139,9 @@ public sealed class BridgeConfig
     public string? Profile { get; set; }
     public string? Build { get; set; }
     public string? Test { get; set; }
+    /// <summary>Hard limit for one build/test command (seconds). A hung
+    /// command is killed instead of locking the tool forever.</summary>
+    public int TimeoutSeconds { get; set; } = 600;
     public List<string> Ignore { get; set; } = [];
 
     public static BridgeConfig Load(string root)
@@ -162,6 +166,8 @@ public sealed class BridgeConfig
     /// settings are preserved.</summary>
     public static void SaveProfile(string root, string profileId)
     {
+        lock (ChatBridgeLock.Gate)
+        {
         var dir = Path.Combine(root, ".chatbridge");
         if (!Directory.Exists(dir)) return;
         try
@@ -183,6 +189,7 @@ public sealed class BridgeConfig
                                         or BridgeException)
         {
             // Remembering the profile must never break the pack.
+        }
         }
     }
 }
@@ -250,10 +257,19 @@ public static class Util
     public static int RunShell(string command, string workingDirectory) =>
         RunShellCapture(command, workingDirectory, out _);
 
-    /// <summary>Run a shell command, echoing output live and capturing it.</summary>
-    public static int RunShellCapture(string command, string workingDirectory, out string output)
+    /// <summary>Exit code returned when a command is killed for exceeding
+    /// its timeout (distinct from any normal build/test failure).</summary>
+    public const int TimeoutExitCode = -124;
+
+    /// <summary>Run a shell command, capturing output (and echoing it live
+    /// unless <paramref name="echo"/> is false). The command is killed —
+    /// whole process tree — after <paramref name="timeoutSeconds"/> so a
+    /// hung build/test can never lock the CLI or the UI forever.</summary>
+    public static int RunShellCapture(
+        string command, string workingDirectory, out string output,
+        int timeoutSeconds = 600, bool echo = true)
     {
-        Console.WriteLine($"> {command}");
+        if (echo) Console.WriteLine($"> {command}");
         var psi = new ProcessStartInfo
         {
             WorkingDirectory = workingDirectory,
@@ -277,12 +293,37 @@ public static class Util
             ?? throw new BridgeException($"Could not start: {command}");
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
-        process.WaitForExit();
-        var outText = stdout.GetAwaiter().GetResult();
-        var errText = stderr.GetAwaiter().GetResult();
-        Console.Write(outText);
-        Console.Error.Write(errText);
+        var limitMs = timeoutSeconds <= 0 ? 600_000
+            : Math.Min(timeoutSeconds, 86_400) * 1000;
+        var timedOut = !process.WaitForExit(limitMs);
+        if (timedOut)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            process.WaitForExit(5000);
+        }
+        // Streams close when the (killed) process tree exits; never block
+        // forever on a grandchild still holding the pipe.
+        string SafeResult(Task<string> task)
+        {
+            try { return task.Wait(5000) ? task.Result : ""; }
+            catch { return ""; }
+        }
+        var outText = SafeResult(stdout);
+        var errText = SafeResult(stderr);
+        if (echo)
+        {
+            Console.Write(outText);
+            Console.Error.Write(errText);
+        }
         output = outText + errText;
+        if (timedOut)
+        {
+            var message =
+                $"دستور بعد از {timeoutSeconds} ثانیه متوقف شد (Timeout) و کشته شد: {command}";
+            if (echo) Console.Error.WriteLine(message);
+            output += "\n" + message + "\n";
+            return TimeoutExitCode;
+        }
         return process.ExitCode;
     }
 }

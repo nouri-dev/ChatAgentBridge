@@ -28,14 +28,15 @@ public static class Patcher
 
             if (kind == "CREATE")
             {
-                patches.Add(new Patch(path, null, body + "\n", IsCreate: true));
+                patches.Add(new Patch(path, null, EnsureTrailingNewline(body),
+                    IsCreate: true));
                 continue;
             }
             if (kind == "FULLFILE")
             {
                 // Whole-file replacement: the fallback when patch blocks
                 // keep failing. Same safety checks as any other block.
-                patches.Add(new Patch(path, null, body + "\n",
+                patches.Add(new Patch(path, null, EnsureTrailingNewline(body),
                     IsCreate: false, IsFullFile: true));
                 continue;
             }
@@ -48,14 +49,27 @@ public static class Patcher
                 throw new BridgeException(
                     $"Patch for {path} is missing <<<SEARCH>>> / <<<REPLACE>>> markers.");
 
-            var search = body[(s + searchMarker.Length)..r].Trim('\n');
-            var replace = body[(r + replaceMarker.Length)..].Trim('\n');
+            // Strip exactly one framing newline on each side. Intentional
+            // blank lines at the edge of SEARCH/REPLACE are content and
+            // must survive (Trim('\n') used to destroy them).
+            var search = StripOneFramingNewline(body[(s + searchMarker.Length)..r]);
+            var replace = StripOneFramingNewline(body[(r + replaceMarker.Length)..]);
             if (search.Length == 0)
                 throw new BridgeException($"Patch for {path} has an empty SEARCH block.");
             patches.Add(new Patch(path, search, replace, IsCreate: false));
         }
         return patches;
     }
+
+    private static string StripOneFramingNewline(string text)
+    {
+        if (text.StartsWith('\n')) text = text[1..];
+        if (text.EndsWith('\n')) text = text[..^1];
+        return text;
+    }
+
+    private static string EnsureTrailingNewline(string body) =>
+        body.EndsWith('\n') ? body : body + "\n";
 
     /// <summary>Validate every patch against current disk state. Throws on the
     /// first problem; in that case nothing has been written.</summary>
@@ -187,24 +201,33 @@ public static class Patcher
         var backupDir = Path.Combine(root, ".chatbridge", "backups", stamp);
         for (var n = 2; Directory.Exists(backupDir); n++)
             backupDir = Path.Combine(root, ".chatbridge", "backups", $"{stamp}-{n}");
-        Directory.CreateDirectory(backupDir);
-
         var manifest = new List<string>();
-        foreach (var change in plan)
+        try
         {
-            if (change.OriginalContent is not null)
+            Directory.CreateDirectory(backupDir);
+            foreach (var change in plan)
             {
-                var backupFile = Path.Combine(backupDir, change.RelativePath);
-                Directory.CreateDirectory(Path.GetDirectoryName(backupFile)!);
-                File.WriteAllText(backupFile, change.OriginalRawContent ?? change.OriginalContent);
-                manifest.Add($"{change.RelativePath}\texisted");
+                if (change.OriginalContent is not null)
+                {
+                    var backupFile = Path.Combine(backupDir, change.RelativePath);
+                    Directory.CreateDirectory(Path.GetDirectoryName(backupFile)!);
+                    File.WriteAllText(backupFile,
+                        change.OriginalRawContent ?? change.OriginalContent);
+                    manifest.Add($"{change.RelativePath}\texisted");
+                }
+                else
+                {
+                    manifest.Add($"{change.RelativePath}\tcreated");
+                }
             }
-            else
-            {
-                manifest.Add($"{change.RelativePath}\tcreated");
-            }
+            File.WriteAllLines(Path.Combine(backupDir, "manifest.txt"), manifest);
         }
-        File.WriteAllLines(Path.Combine(backupDir, "manifest.txt"), manifest);
+        catch (Exception ex)
+        {
+            throw new BridgeException(
+                $"Backup failed before anything was written ({ex.Message}). " +
+                "No project file was changed.");
+        }
 
         var written = new List<PlannedChange>();
         try
@@ -223,25 +246,36 @@ public static class Patcher
         }
         catch (Exception ex)
         {
+            // Roll back from the real backup files on disk (byte-exact,
+            // encoding-safe), and report any file that could not be
+            // restored instead of swallowing the failure.
+            var rollbackFailures = new List<string>();
             foreach (var change in written)
             {
                 try
                 {
-                    if (change.OriginalRawContent is null && change.OriginalContent is null)
+                    if (change.OriginalContent is null)
                         File.Delete(change.FullPath);
                     else
-                        File.WriteAllText(change.FullPath,
-                            change.OriginalRawContent ?? change.OriginalContent);
+                        File.Copy(Path.Combine(backupDir, change.RelativePath),
+                            change.FullPath, overwrite: true);
                 }
-                catch { /* best effort; backup remains for manual restore */ }
+                catch (Exception rollbackEx)
+                {
+                    rollbackFailures.Add(
+                        $"{change.RelativePath}: {rollbackEx.Message}");
+                }
             }
             foreach (var change in plan)
             {
                 try { File.Delete(change.FullPath + ".chatbridge.tmp"); } catch { }
             }
+            var rollbackNote = rollbackFailures.Count == 0
+                ? $"{written.Count} written file(s) were rolled back from backup"
+                : $"ROLLBACK INCOMPLETE for: {string.Join("; ", rollbackFailures)}";
             throw new BridgeException(
-                $"Apply failed ({ex.Message}). {written.Count} written file(s) were rolled back; " +
-                $"backup kept at {backupDir}.");
+                $"Apply failed ({ex.Message}). {rollbackNote}; " +
+                $"backup kept at {backupDir} (restore it with: chatbridge restore).");
         }
         return backupDir;
     }

@@ -597,6 +597,100 @@ public static class SelfTest
                 && v8Page.Payload.Contains("وظیفه‌ها")
                 && v8Page.Payload.Contains("Checkpoint و ادامه با چت‌بات دیگر"));
 
+            // ---- v0.9 checks ------------------------------------------------
+            var hangCommand = OperatingSystem.IsWindows()
+                ? "ping -n 10 127.0.0.1 >nul" : "sleep 5";
+            var timeoutExit = Util.RunShellCapture(
+                hangCommand, root, out var timeoutOutput,
+                timeoutSeconds: 1, echo: false);
+            Check("hanging build/test command is killed by timeout",
+                timeoutExit == Util.TimeoutExitCode
+                && timeoutOutput.Contains("Timeout"));
+
+            File.WriteAllText(Path.Combine(root, "Blank.txt"), "a\n\nb\n");
+            Patcher.Apply(root, Patcher.Plan(root, Patcher.Parse(
+                "<<<FILE Blank.txt>>>\n<<<SEARCH>>>\n\nb\n<<<REPLACE>>>\n\nc\n<<<END>>>\n")));
+            Check("intentional blank line in SEARCH survives parsing",
+                File.ReadAllText(Path.Combine(root, "Blank.txt")) == "a\n\nc\n");
+            Check("CREATE does not add a second trailing newline",
+                Patcher.Parse("<<<CREATE X.txt>>>\nline\n\n<<<END>>>\n")[0].Replace
+                    == "line\n"
+                && Patcher.Parse("<<<CREATE X.txt>>>\nline\n<<<END>>>\n")[0].Replace
+                    == "line\n");
+
+            Check("placeholder inside comment or string is not lazy",
+                MessageFlow.CheckReply(
+                    "<<<FULLFILE Models/Full.cs>>>\nclass Full {\n" +
+                    "    // ...\n    string s = \"...\";\n}\n<<<END>>>\n")
+                    .IsComplete);
+
+            File.WriteAllText(Path.Combine(root, "Force.txt"), "old\n");
+            var forceReply = Path.Combine(root, "force-reply.md");
+            File.WriteAllText(forceReply,
+                "<<<FULLFILE Force.txt>>>\nnew\n...\n<<<END>>>\n");
+            Check("lazy reply needs --force-warnings, then applies",
+                MessageFlow.CheckReply(File.ReadAllText(forceReply)).CanForce
+                && Throws(() => Commands.Apply([root, "--response", forceReply,
+                    "--yes", "--no-build", "--no-test"]))
+                && File.ReadAllText(Path.Combine(root, "Force.txt")) == "old\n"
+                && Commands.Apply([root, "--response", forceReply, "--yes",
+                    "--no-build", "--no-test", "--force-warnings"]) == 0
+                && File.ReadAllText(Path.Combine(root, "Force.txt"))
+                    .Contains("new"));
+            var structuralReply = Path.Combine(root, "structural-reply.md");
+            File.WriteAllText(structuralReply,
+                "<<<FILE Force.txt>>>\n<<<SEARCH>>>\nnew\n<<<REPLACE>>>\nx\n");
+            Check("structural incompleteness cannot be forced",
+                Throws(() => Commands.Apply([root, "--response", structuralReply,
+                    "--yes", "--no-build", "--no-test", "--force-warnings"])));
+
+            Check("error key is stable across line shifts and numbers",
+                new BuildError("CS9001", "Models/Comment.cs", 5, 1,
+                    "expected 3 arguments").Key
+                == new BuildError("CS9001", "Models/Comment.cs", 9, 1,
+                    "expected 5 arguments").Key);
+
+            var secretSamples = new[]
+            {
+                "Authorization: Bear" + "er abcdef1234567890ABCDEF",
+                "client_" + "secret = \"s3cr3t-value-123\"",
+                "api_" + "key: \"abcd1234efgh5678\"",
+                "Server=db;Database=App;User Id=appuser;",
+                "eyJ" + "abcdefghijklmnop.eyJ" + "qrstuvwxyz123456.abc123def456ghi789",
+            };
+            Check("new secret patterns are detected",
+                secretSamples.All(Scanner.ContainsSecret));
+            Check("ordinary code is not flagged as secret",
+                !Scanner.ContainsSecret(
+                    "var apiKey = GetApiKey();\n" +
+                    "var header = \"Bearer \" + token;\n" +
+                    "// client_secret is read from the vault at runtime\n" +
+                    "var count = items.Count;\n"));
+
+            File.WriteAllText(Path.Combine(root, "A2.txt"), "old2\n");
+            File.WriteAllText(Path.Combine(root, "blocker2"), "not a folder\n");
+            var rollback2Plan = new List<PlannedChange>
+            {
+                new("A2.txt", Path.Combine(root, "A2.txt"), "old2\n", "new2\n",
+                    false, "old2\n", "\n"),
+                new("blocker2/B.txt", Path.Combine(root, "blocker2", "B.txt"),
+                    null, "x\n", true),
+            };
+            string? rollbackMessage = null;
+            try { Patcher.Apply(root, rollback2Plan); }
+            catch (BridgeException ex) { rollbackMessage = ex.Message; }
+            Check("rollback restores from backup and reports it",
+                rollbackMessage is not null
+                && rollbackMessage.Contains("rolled back from backup")
+                && File.ReadAllText(Path.Combine(root, "A2.txt")) == "old2\n");
+
+            Parallel.For(0, 20, i => ProjectMemory.AppendHistory(
+                root, $"concurrent-{i}", ["Models/Comment.cs"], "موفق"));
+            var historyText = File.ReadAllText(ProjectMemory.HistoryPath(root));
+            Check("concurrent history appends lose no entries",
+                Enumerable.Range(0, 20).All(i =>
+                    historyText.Contains($"concurrent-{i}")));
+
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
                 && Util.EstimateTokens("") == 0);
