@@ -110,6 +110,26 @@ public static class SelfTest
                 && uiPage.Payload.Contains(uiToken));
             Check("ui page refuses without token",
                 Ui.Handle("GET", "/", "", root, uiToken, host: "127.0.0.1:5317").Status == 403);
+            // In-process server handle for the desktop shell: starts without
+            // a browser, serves the page at its token URL, stops on Dispose.
+            var serverPort = 15417 + Random.Shared.Next(2000);
+            string serverUrl;
+            using (var server = Ui.Start(root, serverPort))
+            {
+                serverUrl = server.Url;
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                var served = http.GetStringAsync(server.Url).GetAwaiter().GetResult();
+                Check("ui server handle serves page at token url",
+                    server.Url.Contains("token=") && served.Contains("ChatAgentBridge"));
+            }
+            var serverStopped = false;
+            try
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+                http.GetStringAsync(serverUrl).GetAwaiter().GetResult();
+            }
+            catch { serverStopped = true; }
+            Check("ui server handle stops on dispose", serverStopped);
             var uiScan = UiPost("/api/scan", UiBody(new { path = root }));
             Check("ui scan lists files without secrets",
                 uiScan.Status == 200 && uiScan.Payload.Contains("Comment.cs")

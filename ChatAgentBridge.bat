@@ -1,13 +1,19 @@
 @echo off
-rem ChatAgentBridge launcher: starts the local Persian UI.
+rem ChatAgentBridge launcher.
 rem Optional argument: project folder, e.g.
 rem   ChatAgentBridge.bat "D:\my website\AmirPortfolio"
-rem Uses the published exe in .\dist when present, otherwise dotnet run.
+rem Prefers the desktop app in .\dist-desktop, then the CLI exe in .\dist,
+rem otherwise dotnet run (browser UI).
 setlocal
 cd /d "%~dp0"
 
 set "PROJECT=%~1"
 if "%PROJECT%"=="" set "PROJECT=D:\my website\AmirPortfolio"
+
+if exist "%~dp0dist-desktop\ChatAgentBridge.Desktop.exe" (
+    start "" "%~dp0dist-desktop\ChatAgentBridge.Desktop.exe" "%PROJECT%"
+    exit /b 0
+)
 
 if exist "%~dp0dist\chatbridge.exe" (
     "%~dp0dist\chatbridge.exe" ui "%PROJECT%"

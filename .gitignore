@@ -5,3 +5,5 @@ context-pack.md
 repomix-output.*
 *.user
 .vs/
+dist/
+dist-desktop/

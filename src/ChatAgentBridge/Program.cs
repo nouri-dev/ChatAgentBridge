@@ -61,7 +61,7 @@ public static class Program
     private static void PrintHelp()
     {
         Console.WriteLine("""
-            ChatAgentBridge 0.6 - work agent-style with a cheap web chatbot
+            ChatAgentBridge 0.7 - work agent-style with a cheap web chatbot
 
             Usage:
               chatbridge init    [projectPath]

@@ -16,30 +16,55 @@ public static class Ui
     public static int Run(string[] args)
     {
         var a = new Args(args);
-        var startPath = Path.GetFullPath(a.ProjectPath);
-        var port = a.GetInt("port", 5317);
+        using var server = Start(a.ProjectPath, a.GetInt("port", 5317));
 
+        Console.WriteLine($"ChatAgentBridge UI: {server.Url}");
+        Console.WriteLine("Press Ctrl+C to stop. The UI is local only (127.0.0.1) and the link above carries a one-run token; do not share it.");
+        TryOpenBrowser(server.Url);
+
+        using var stopped = new ManualResetEventSlim();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            stopped.Set();
+        };
+        stopped.Wait();
+        return 0;
+    }
+
+    /// <summary>Start the UI server in-process (used by the desktop shell):
+    /// no browser is opened and nothing blocks. Dispose to stop.</summary>
+    public static UiServer Start(string projectPath, int port = 5317)
+    {
+        var startPath = Path.GetFullPath(projectPath);
         var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
-        using var listener = new HttpListener();
-        string url;
+        var listener = new HttpListener();
+        var firstPort = port;
         while (true)
         {
-            url = $"http://127.0.0.1:{port}/?token={token}";
             listener.Prefixes.Clear();
             listener.Prefixes.Add($"http://127.0.0.1:{port}/");
             try { listener.Start(); break; }
-            catch (HttpListenerException) when (port < 5337) { port++; }
+            catch (HttpListenerException) when (port < firstPort + 20) { port++; }
         }
 
-        Console.WriteLine($"ChatAgentBridge UI: {url}");
-        Console.WriteLine("Press Ctrl+C to stop. The UI is local only (127.0.0.1) and the link above carries a one-run token; do not share it.");
-        TryOpenBrowser(url);
-
-        while (true)
+        var server = new UiServer(listener, port, token);
+        _ = Task.Run(async () =>
         {
-            var context = listener.GetContext();
-            _ = Task.Run(() => Serve(context, startPath, token, port));
-        }
+            while (listener.IsListening)
+            {
+                HttpListenerContext context;
+                try { context = await listener.GetContextAsync(); }
+                catch (Exception ex) when (ex is HttpListenerException
+                    or ObjectDisposedException or InvalidOperationException)
+                {
+                    break; // listener stopped/disposed
+                }
+                var boundPort = port;
+                _ = Task.Run(() => Serve(context, startPath, token, boundPort));
+            }
+        });
+        return server;
     }
 
     private static void TryOpenBrowser(string url)
@@ -548,6 +573,11 @@ public static class Ui
           <h1>Chat<span>Agent</span>Bridge</h1>
           <p class="muted">با چت‌بات ارزان مثل ایجنت کار کن: بستهٔ Context بساز، در چت‌بات پیست کن، پاسخ را برگردان، Diff را ببین و با تأیید خودت اعمال کن. هیچ چیزی خودکار ارسال نمی‌شود.</p>
           <p class="muted" id="status"></p>
+          <div class="card" id="desktopBanner" style="display:none;border-color:var(--lime)">
+            <b>پاسخ چت‌بات در کلیپ‌بورد پیدا شد.</b>
+            <button onclick="useClipboardReply()">بیار توی بخش بررسی تغییرات</button>
+            <button class="secondary" onclick="$('desktopBanner').style.display='none'">نه، لازم نیست</button>
+          </div>
           <nav class="tabs">
             <button id="tabbtn-project" class="active" onclick="showTab('project')">پروژه و اسکن</button>
             <button id="tabbtn-pack" onclick="showTab('pack')">ساخت بسته</button>
@@ -562,6 +592,7 @@ public static class Ui
             <div class="chips" id="recent"></div>
             <label>مسیر پوشهٔ پروژه</label>
             <input type="text" id="path" value="__START_PATH__" dir="ltr">
+            <button class="secondary" id="pickFolder" style="display:none" onclick="pickFolderDesktop()">انتخاب پوشه</button>
             <button class="secondary" onclick="initProject()">آماده‌سازی پروژه</button>
             <button onclick="scan()">اسکن فایل‌ها</button>
             <p class="muted" id="scanInfo"></p>
@@ -803,8 +834,55 @@ public static class Ui
             await navigator.clipboard.writeText($('continueText').value);
             $('continueInfo').textContent = 'کپی شد. حالا در چت‌بات جدید پیست کن.';
           }
+          // Desktop shell (WebView2) bridge; harmless in a plain browser.
+          const desktop = window.chrome && window.chrome.webview;
+          if (desktop) $('pickFolder').style.display = '';
+          function postDesktop(type){ if (desktop) window.chrome.webview.postMessage(JSON.stringify({type})); }
+          function pickFolderDesktop(){ postDesktop('pickFolder'); }
+          function useClipboardReply(){
+            $('desktopBanner').style.display = 'none';
+            postDesktop('useClipboard');
+          }
+          window.chatbridgeSetProject = function(path){
+            $('path').value = path;
+            showTab('project');
+            scan();
+          };
+          window.chatbridgeSetReply = function(text){
+            $('reply').value = text;
+            previewHash = '';
+            $('diff').innerHTML = '';
+            showTab('review');
+            $('status').textContent = 'پاسخ چت‌بات وارد شد؛ «پیش‌نمایش تغییرات» را بزن و Diff را ببین.';
+          };
+          window.chatbridgeClipboardFound = function(){
+            $('desktopBanner').style.display = '';
+          };
         </script>
         </body>
         </html>
         """;
+}
+
+/// <summary>Handle for an in-process UI server started by <see cref="Ui.Start"/>.</summary>
+public sealed class UiServer : IDisposable
+{
+    private readonly HttpListener _listener;
+
+    internal UiServer(HttpListener listener, int port, string token)
+    {
+        _listener = listener;
+        Port = port;
+        Url = $"http://127.0.0.1:{port}/?token={token}";
+    }
+
+    public int Port { get; }
+
+    /// <summary>Local URL including the one-run token. Do not share it.</summary>
+    public string Url { get; }
+
+    public void Dispose()
+    {
+        try { _listener.Close(); } catch { /* already closed */ }
+    }
 }

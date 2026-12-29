@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>ChatAgentBridge.Desktop</AssemblyName>
+    <RootNamespace>ChatAgentBridge.Desktop</RootNamespace>
+    <!-- Lets the project restore/build on non-Windows CI too. -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ChatAgentBridge\ChatAgentBridge.csproj" />
+    <!-- Only the desktop shell has a package; the core CLI stays package-free.
+         NuGet downloads this automatically on first build. -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
+  </ItemGroup>
+</Project>
