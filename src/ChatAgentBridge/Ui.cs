@@ -228,6 +228,12 @@ public static class Ui
                         profile = config.Profile ?? "generic",
                     });
                 }
+                case "/api/autofill":
+                {
+                    var response = GetString(root, "response") ?? "";
+                    var result = AutoFill.Convert(project, config, response);
+                    return Ok(new { patch = result.Patch, notes = result.Notes });
+                }
                 case "/api/search":
                 {
                     var q = GetString(root, "q") ?? "";
@@ -747,6 +753,8 @@ public static class Ui
             <label>پاسخ کامل چت‌بات را اینجا پیست کن</label>
             <textarea id="reply" oninput="previewHash='';$('diff').innerHTML='';" placeholder="<<<FILE Models/Comment.cs>>> ..."></textarea>
             <button class="secondary" onclick="preview()">پیش‌نمایش تغییرات</button>
+            <button class="secondary" onclick="autoFill()">تبدیل خودکار پاسخ متنی به Patch</button>
+            <div class="muted" id="autoFillNotes"></div>
             <div id="replyWarnings"></div>
             <div id="diff"></div>
             <h2 style="margin-top:18px"><span class="step">۴</span>اعمال</h2>
@@ -1039,6 +1047,13 @@ public static class Ui
           async function copyPack(){
             await navigator.clipboard.writeText($('packText').value);
             $('packInfo').textContent = 'کپی شد. حالا در چت‌بات پیست کن.';
+          }
+          async function autoFill(){
+            try{
+              const j = await api('/api/autofill', {path:$('path').value, response:$('reply').value});
+              $('autoFillNotes').innerHTML = (j.notes||[]).map(escapeHtml).join('<br>');
+              if (j.patch) { $('reply').value = j.patch; preview(); }
+            }catch(e){ showError(e); }
           }
           async function preview(){
             try{
