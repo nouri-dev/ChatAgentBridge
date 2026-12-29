@@ -228,6 +228,35 @@ public static class Ui
                         profile = config.Profile ?? "generic",
                     });
                 }
+                case "/api/repomix":
+                {
+                    // Optional helper integration: use Repomix only if the
+                    // user already installed it; never download anything.
+                    var probe = Util.RunShellCapture("repomix --version", project,
+                        out var version, 30, echo: false);
+                    if (probe != 0)
+                        return Ok(new
+                        {
+                            installed = false,
+                            message = "Repomix نصب نیست. برای نصب اختیاری در PowerShell بزن: npm install -g repomix — برنامه بدون آن هم کامل کار می‌کند.",
+                        });
+                    var outFile = Path.Combine(project, ".chatbridge", "repomix-pack.md");
+                    Directory.CreateDirectory(Path.GetDirectoryName(outFile)!);
+                    var exit = Util.RunShellCapture(
+                        $"repomix --output \"{outFile}\" --style markdown",
+                        project, out var log, 300, echo: false);
+                    if (exit != 0 || !File.Exists(outFile))
+                        return Ok(new { installed = true, message = "Repomix خطا داد: " + log });
+                    var pack = File.ReadAllText(outFile);
+                    return Ok(new
+                    {
+                        installed = true,
+                        version = version.Trim(),
+                        pack,
+                        tokens = Util.EstimateTokens(pack),
+                        message = "بستهٔ کامل پروژه با Repomix ساخته شد؛ اسرار را خودت هم یک نگاه بینداز قبل از ارسال.",
+                    });
+                }
                 case "/api/autofill":
                 {
                     var response = GetString(root, "response") ?? "";
@@ -736,6 +765,7 @@ public static class Ui
             <button onclick="pack()">ساخت بسته</button>
             <button class="secondary" onclick="copyPack()">کپی بسته</button>
             <button class="secondary" id="startChat" onclick="startWithChatbot()">شروع کار با چت‌بات</button>
+            <button class="secondary" onclick="repomixPack()">بستهٔ کامل با Repomix (اختیاری)</button>
             <div class="muted" id="taskSuggestions"></div>
             <p class="muted" id="packInfo"></p>
             <div class="muted" id="packSkipped"></div>
@@ -1047,6 +1077,13 @@ public static class Ui
           async function copyPack(){
             await navigator.clipboard.writeText($('packText').value);
             $('packInfo').textContent = 'کپی شد. حالا در چت‌بات پیست کن.';
+          }
+          async function repomixPack(){
+            try{
+              const j = await api('/api/repomix', {path:$('path').value});
+              $('packInfo').textContent = j.message || '';
+              if (j.pack) $('packText').value = j.pack;
+            }catch(e){ showError(e); }
           }
           async function autoFill(){
             try{
