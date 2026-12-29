@@ -1,0 +1,99 @@
+# ChatAgentBridge
+
+ابزار محلی برای کار کردن با چت‌بات‌های وب (ChatGPT / Claude / Gemini) مثل یک Agent،
+بدون API Key و بدون هزینهٔ اضافه: فقط همان اشتراک ارزان چت‌بات.
+
+چت‌بات به فایل‌های پروژه دسترسی ندارد؛ این ابزار واسط می‌شود:
+
+```text
+پروژهٔ تو ──pack──► context-pack.md ──پیست در چت‌بات──► پاسخ (Patch)
+پاسخ چت‌بات ──apply──► پیش‌نمایش Diff ──تأیید تو──► اعمال + پشتیبان + Build/Test
+```
+
+- هیچ اتصال شبکه‌ای ندارد؛ چیزی خودکار ارسال نمی‌شود.
+- فایل‌های حساس (`.env`، `appsettings*.json`، کلیدها و هر فایلی که داخلش
+  رمز/کلید دیده شود) هرگز وارد بسته نمی‌شوند و Patch روی آن‌ها رد می‌شود.
+- قبل از اعمال، کل Patch اعتبارسنجی می‌شود؛ اگر یک بخش خراب باشد هیچ فایلی تغییر نمی‌کند.
+- از فایل‌های قبلی پشتیبان گرفته می‌شود و با `restore` برمی‌گردند.
+
+## نیازمندی
+
+فقط .NET 10 SDK (همانی که با Visual Studio داری). هیچ پکیج اضافه‌ای لازم نیست.
+
+## اجرا
+
+```powershell
+cd ChatAgentBridge
+dotnet run --project src/ChatAgentBridge -- init "D:\my website\AmirPortfolio"
+```
+
+بعد فایل `.chatbridge/PROJECT_CONTEXT.md` داخل پروژه‌ات را یک بار پر کن
+(معماری، قراردادها، دستور Build/Test؛ کوتاه نگهش دار).
+
+### ۱) ساخت بستهٔ Context برای یک کار
+
+```powershell
+dotnet run --project src/ChatAgentBridge -- pack "D:\my website\AmirPortfolio" `
+  --task "Add comment moderation: Approved flag on Comment and admin approve action" `
+  --files "Models/Comment.cs,Controllers/CommentsController.cs" `
+  --budget 30000
+```
+
+خروجی `context-pack.md` شامل این‌هاست:
+
+1. شرح کار + دستور قالب پاسخ برای چت‌بات
+2. خلاصهٔ ثابت پروژه (`PROJECT_CONTEXT.md`)
+3. نقشهٔ فشردهٔ کل پروژه (فقط امضای کلاس‌ها و متدها، بدون بدنه)
+4. راهنمای وابستگی: تایپ‌هایی که فایل‌های انتخاب‌شده استفاده می‌کنند کجا تعریف شده‌اند
+5. متن کامل فقط فایل‌های مرتبط با همان کار
+
+اگر `--files` ندهی، از کلمات لاتین داخل `--task` فایل‌های مرتبط را حدس می‌زند.
+اگر بسته از بودجهٔ توکن بیشتر شود، کم‌اهمیت‌ترین فایل‌ها به «فقط امضا» تبدیل می‌شوند
+و هشدار می‌گیری؛ کل پروژه هرگز یکجا ارسال نمی‌شود.
+
+### ۲) پاسخ چت‌بات را ذخیره و اعمال کن
+
+محتوای `context-pack.md` را در چت‌بات پیست کن. پاسخش را در `reply.md` ذخیره کن، بعد:
+
+```powershell
+dotnet run --project src/ChatAgentBridge -- apply "D:\my website\AmirPortfolio" --response reply.md
+```
+
+اول Diff را می‌بینی، تأیید می‌کنی، بعد اعمال می‌شود، پشتیبان گرفته می‌شود و
+Build/Test تعریف‌شده در `.chatbridge/config.json` اجرا می‌شود.
+اگر Build خراب شد، متن خطا را به همان چت‌بات بده تا Patch اصلاحی بدهد،
+یا با دستور زیر برگرد:
+
+```powershell
+dotnet run --project src/ChatAgentBridge -- restore "D:\my website\AmirPortfolio"
+```
+
+### دستورهای دیگر
+
+```powershell
+# کدام فایل‌ها سنگین‌اند و کل پروژه چند توکن است؟
+dotnet run --project src/ChatAgentBridge -- scan "D:\my website\AmirPortfolio"
+
+# فقط پیش‌نمایش، بدون تغییر
+dotnet run --project src/ChatAgentBridge -- apply . --response reply.md --dry-run
+
+# تست خود ابزار
+dotnet run --project src/ChatAgentBridge -- selftest
+```
+
+## قالب Patch که چت‌بات باید برگرداند
+
+داخل هر بستهٔ Context برای چت‌بات توضیح داده می‌شود. خلاصه‌اش در
+[docs/PROTOCOL.md](docs/PROTOCOL.md) و نمونه در [examples/reply.md](examples/reply.md).
+
+## نقشهٔ راه
+
+- [x] v0.1 اسکن + نقشهٔ امضاها + بستهٔ بودجه‌دار + اعمال Patch با تأیید و پشتیبان
+- [ ] انتخاب خودکار دقیق‌تر فایل‌های مرتبط (وابستگی Razor/DI/EF)
+- [ ] Preset برای هر بخش پروژه (مثلاً articles، comments، admin)
+- [ ] خروجی گرفتن از خطای Build به‌صورت بستهٔ آماده برای چت‌بات
+- [ ] رابط گرافیکی دسکتاپ
+
+## مجوز
+
+MIT

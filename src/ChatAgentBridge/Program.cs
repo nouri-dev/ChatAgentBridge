@@ -1,0 +1,217 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace ChatAgentBridge;
+
+/// <summary>
+/// ChatAgentBridge: a local, human-in-the-loop bridge between a web chatbot
+/// (cheap subscription, no API key) and a multi-file project on disk.
+///
+///   chatbot  --(context pack)-->  you paste it in the chat
+///   chatbot  --(patch blocks)-->  you save the reply, bridge previews,
+///                                 you approve, bridge applies + backs up
+///                                 + optionally builds/tests.
+///
+/// Nothing is sent anywhere by this tool. It never talks to the network.
+/// </summary>
+public static class Program
+{
+    public static int Main(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintHelp();
+            return 0;
+        }
+
+        try
+        {
+            var rest = args.Skip(1).ToArray();
+            return args[0].ToLowerInvariant() switch
+            {
+                "init" => Commands.Init(rest),
+                "scan" => Commands.Scan(rest),
+                "pack" => Commands.Pack(rest),
+                "apply" => Commands.Apply(rest),
+                "restore" => Commands.Restore(rest),
+                "selftest" => SelfTest.Run(),
+                _ => Unknown(args[0]),
+            };
+        }
+        catch (BridgeException ex)
+        {
+            Console.Error.WriteLine($"ERROR: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static int Unknown(string cmd)
+    {
+        Console.Error.WriteLine($"Unknown command: {cmd}");
+        PrintHelp();
+        return 1;
+    }
+
+    private static void PrintHelp()
+    {
+        Console.WriteLine("""
+            ChatAgentBridge 0.1 - work agent-style with a cheap web chatbot
+
+            Usage:
+              chatbridge init    [projectPath]
+              chatbridge scan    [projectPath] [--top 20]
+              chatbridge pack    [projectPath] --task "what to do"
+                                 [--files a.cs,b.cshtml] [--include "Controllers/*.cs"]
+                                 [--budget 30000] [--map-tokens 4000]
+                                 [--out context-pack.md]
+              chatbridge apply   [projectPath] --response reply.md
+                                 [--dry-run] [--yes]
+                                 [--build "dotnet build"] [--test "dotnet test"]
+              chatbridge restore [projectPath] [--backup 20261229-113000]
+              chatbridge selftest
+
+            Flow:
+              1. init once per project, fill .chatbridge/PROJECT_CONTEXT.md
+              2. pack  -> paste context-pack.md into ChatGPT/Claude/Gemini web chat
+              3. save the chatbot reply to reply.md
+              4. apply -> preview diff, approve, backup, apply, build/test
+            """);
+    }
+}
+
+public sealed class BridgeException(string message) : Exception(message);
+
+/// <summary>Simple --key value / --flag argument reader.</summary>
+public sealed class Args
+{
+    private readonly Dictionary<string, string?> _options = new(StringComparer.OrdinalIgnoreCase);
+    public List<string> Positional { get; } = [];
+
+    public Args(string[] args)
+    {
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i].StartsWith("--", StringComparison.Ordinal))
+            {
+                var key = args[i][2..];
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    _options[key] = args[++i];
+                else
+                    _options[key] = null;
+            }
+            else
+            {
+                Positional.Add(args[i]);
+            }
+        }
+    }
+
+    public string? Get(string key) => _options.TryGetValue(key, out var v) ? v : null;
+    public bool Has(string key) => _options.ContainsKey(key);
+    public int GetInt(string key, int fallback) =>
+        int.TryParse(Get(key), out var v) ? v : fallback;
+    public string ProjectPath => Positional.Count > 0 ? Positional[0] : ".";
+}
+
+public sealed class BridgeConfig
+{
+    public int Budget { get; set; } = 30000;
+    public int MapTokens { get; set; } = 4000;
+    public string? Build { get; set; }
+    public string? Test { get; set; }
+    public List<string> Ignore { get; set; } = [];
+
+    public static BridgeConfig Load(string root)
+    {
+        var path = Path.Combine(root, ".chatbridge", "config.json");
+        if (!File.Exists(path)) return new BridgeConfig();
+        try
+        {
+            return JsonSerializer.Deserialize<BridgeConfig>(
+                File.ReadAllText(path),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                ?? new BridgeConfig();
+        }
+        catch (JsonException ex)
+        {
+            throw new BridgeException($".chatbridge/config.json is not valid JSON: {ex.Message}");
+        }
+    }
+}
+
+public static class Util
+{
+    /// <summary>Rough token estimate: ~4 chars/token for code/English,
+    /// non-ASCII (e.g. Persian) costs more, counted as ~1.5 chars/token.</summary>
+    public static int EstimateTokens(string text)
+    {
+        var ascii = 0;
+        var other = 0;
+        foreach (var c in text)
+        {
+            if (c < 128) ascii++;
+            else other++;
+        }
+        return (int)Math.Ceiling(ascii / 4.0 + other / 1.5);
+    }
+
+    public static string NormalizeNewlines(string text) =>
+        text.Replace("\r\n", "\n").Replace("\r", "\n");
+
+    public static string Relative(string root, string fullPath) =>
+        Path.GetRelativePath(root, fullPath).Replace('\\', '/');
+
+    /// <summary>Resolve a project-relative path and refuse anything that
+    /// escapes the project root (path traversal from a chatbot reply).</summary>
+    public static string ResolveInside(string root, string relativePath)
+    {
+        if (Path.IsPathRooted(relativePath))
+            throw new BridgeException($"Absolute paths are not allowed: {relativePath}");
+        var fullRoot = Path.GetFullPath(root);
+        var full = Path.GetFullPath(Path.Combine(fullRoot, relativePath));
+        if (!full.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(full, fullRoot, StringComparison.OrdinalIgnoreCase))
+            throw new BridgeException($"Path escapes the project: {relativePath}");
+        return full;
+    }
+
+    /// <summary>Minimal glob: * = any chars except /, ** = any chars, ? = one char.</summary>
+    public static bool GlobMatch(string pattern, string path)
+    {
+        var regex = "^" + Regex.Escape(pattern.Replace('\\', '/'))
+            .Replace(@"\*\*", "§")
+            .Replace(@"\*", "[^/]*")
+            .Replace(@"\?", "[^/]")
+            .Replace("§", ".*") + "$";
+        return Regex.IsMatch(path, regex, RegexOptions.IgnoreCase);
+    }
+
+    public static int RunShell(string command, string workingDirectory)
+    {
+        Console.WriteLine($"> {command}");
+        var psi = new ProcessStartInfo
+        {
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+        };
+        if (OperatingSystem.IsWindows())
+        {
+            psi.FileName = "cmd.exe";
+            psi.ArgumentList.Add("/c");
+            psi.ArgumentList.Add(command);
+        }
+        else
+        {
+            psi.FileName = "/bin/sh";
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add(command);
+        }
+        using var process = Process.Start(psi)
+            ?? throw new BridgeException($"Could not start: {command}");
+        process.WaitForExit();
+        return process.ExitCode;
+    }
+}

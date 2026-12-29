@@ -1,0 +1,133 @@
+using System.Text.RegularExpressions;
+
+namespace ChatAgentBridge;
+
+public sealed record ProjectFile(string RelativePath, string FullPath, long Bytes)
+{
+    public string Extension => Path.GetExtension(RelativePath).ToLowerInvariant();
+}
+
+/// <summary>Finds text source files, always excluding build output,
+/// dependencies and anything that looks like a secret.</summary>
+public static class Scanner
+{
+    private static readonly HashSet<string> SkippedDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", ".vs", ".idea", "bin", "obj", "node_modules", ".chatbridge",
+        "packages", "TestResults", ".next", "dist", "build", "vendor",
+    };
+
+    private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".cs", ".cshtml", ".razor", ".csproj", ".sln", ".slnx", ".props", ".targets",
+        ".js", ".ts", ".jsx", ".tsx", ".css", ".scss", ".html", ".htm",
+        ".json", ".xml", ".md", ".txt", ".yml", ".yaml", ".toml", ".ini",
+        ".py", ".java", ".go", ".rs", ".php", ".rb", ".sql", ".sh", ".ps1",
+        ".gitignore", ".editorconfig", ".resx",
+    };
+
+    // Files that must never be packed or patched by a chatbot reply.
+    private static readonly string[] SecretNamePatterns =
+    [
+        ".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "*.cer",
+        "secrets.json", "*secrets*.json", "appsettings*.json",
+        "id_rsa*", "*.pubxml.user", "*.user", "repomix-output.*",
+        ".repomixignore", "credentials*", "*.kdbx",
+    ];
+
+    // Content that marks a file as containing a credential. Such files are
+    // excluded from packs entirely; the pattern is never printed back.
+    private static readonly Regex SecretContent = new(
+        @"(BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|Password\s*=\s*[^;\s""']{4,}|Pwd\s*=\s*[^;\s""']{4,})",
+        RegexOptions.Compiled);
+
+    public static bool IsSecretPath(string relativePath)
+    {
+        var name = Path.GetFileName(relativePath);
+        return SecretNamePatterns.Any(p =>
+            Util.GlobMatch(p, name) || Util.GlobMatch(p, relativePath));
+    }
+
+    public static bool ContainsSecret(string content) => SecretContent.IsMatch(content);
+
+    public static List<ProjectFile> Scan(string root, BridgeConfig config)
+    {
+        var fullRoot = Path.GetFullPath(root);
+        if (!Directory.Exists(fullRoot))
+            throw new BridgeException($"Project folder not found: {root}");
+
+        var extraIgnore = LoadIgnoreFile(fullRoot).Concat(config.Ignore).ToList();
+        var files = new List<ProjectFile>();
+
+        foreach (var full in Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories))
+        {
+            var rel = Util.Relative(fullRoot, full);
+            var parts = rel.Split('/');
+            if (parts.Any(p => SkippedDirs.Contains(p))) continue;
+            if (IsSecretPath(rel)) continue;
+            if (extraIgnore.Any(p => Util.GlobMatch(p, rel) || Util.GlobMatch(p, parts[^1]))) continue;
+
+            var ext = Path.GetExtension(rel);
+            var name = parts[^1];
+            if (!TextExtensions.Contains(ext) && name is not (".gitignore" or ".editorconfig" or "Dockerfile"))
+                continue;
+
+            var info = new FileInfo(full);
+            if (info.Length > 512 * 1024) continue; // huge generated/minified files
+            files.Add(new ProjectFile(rel, full, info.Length));
+        }
+
+        return files.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static List<string> LoadIgnoreFile(string root)
+    {
+        var patterns = new List<string>();
+        foreach (var name in new[] { ".chatbridgeignore", Path.Combine(".chatbridge", "ignore.txt") })
+        {
+            var path = Path.Combine(root, name);
+            if (!File.Exists(path)) continue;
+            patterns.AddRange(File.ReadAllLines(path)
+                .Select(l => l.Trim())
+                .Where(l => l.Length > 0 && !l.StartsWith('#')));
+        }
+        return patterns;
+    }
+
+    public static string ReadText(ProjectFile file) =>
+        Util.NormalizeNewlines(File.ReadAllText(file.FullPath));
+
+    /// <summary>Extract a compact signature map of one file: type and member
+    /// declarations without bodies. This is the cheap "repo map" layer.</summary>
+    public static List<string> Signatures(ProjectFile file, string content)
+    {
+        var result = new List<string>();
+        foreach (var raw in content.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.Length > 220) continue;
+            if (IsSignatureLine(file.Extension, line))
+                result.Add(line.TrimEnd('{').TrimEnd());
+            if (result.Count >= 60) break;
+        }
+        return result;
+    }
+
+    private static bool IsSignatureLine(string ext, string line) => ext switch
+    {
+        ".cs" => Regex.IsMatch(line,
+            @"^(public|private|protected|internal|static|sealed|abstract|partial|async|override|virtual|readonly|record|class|interface|enum|struct|namespace)\b.*(\(|;|\{|=>|class |interface |record |enum |struct |namespace )")
+            && !line.Contains('=') || Regex.IsMatch(line, @"^(namespace|public (sealed |abstract |partial |static )?(class|interface|record|enum|struct))\b"),
+        ".cshtml" or ".razor" => line.StartsWith("@model") || line.StartsWith("@inject")
+            || line.StartsWith("@page") || line.Contains("<partial"),
+        ".js" or ".ts" or ".jsx" or ".tsx" => Regex.IsMatch(line,
+            @"^(export )?(async )?(function|class|const \w+ = (async )?\()"),
+        ".css" or ".scss" => line.EndsWith('{') && !line.StartsWith('@'),
+        _ => false,
+    };
+
+    /// <summary>Type names declared in a C# file (for dependency hints).</summary>
+    public static IEnumerable<string> DeclaredTypes(string content) =>
+        Regex.Matches(content, @"\b(?:class|interface|record|enum|struct)\s+([A-Z]\w*)")
+            .Select(m => m.Groups[1].Value).Distinct();
+}
