@@ -667,7 +667,7 @@ public static class Ui
             <input type="text" id="path" value="__START_PATH__" dir="ltr">
             <button class="secondary" id="pickFolder" style="display:none" onclick="pickFolderDesktop()">انتخاب پوشه</button>
             <button class="secondary" onclick="initProject()">آماده‌سازی پروژه</button>
-            <button onclick="scan()">اسکن فایل‌ها</button>
+            <button class="secondary" title="اسکن دوباره (میانبر)" onclick="scan()">↻ اسکن دوباره</button>
             <p class="muted" id="scanInfo"></p>
             <div class="muted" id="skippedInfo"></div>
             <label>جستجو در فایل‌ها</label>
@@ -818,8 +818,16 @@ public static class Ui
               ? list.map(r => '<button class="chip" title="' + escapeHtml(r.path) + '" onclick="pickProject(this)" data-path="' + escapeHtml(r.path) + '">' + escapeHtml(r.name) + '</button>').join('')
               : '<span class="muted">هنوز پروژه‌ای ثبت نشده؛ مسیر را وارد و اسکن کن.</span>';
           }
-          function pickProject(btn){ $('path').value = btn.dataset.path; $('status').textContent = 'پروژه انتخاب شد؛ حالا اسکن کن.'; }
+          function pickProject(btn){ $('path').value = btn.dataset.path; scan(); }
           renderRecent(__RECENT__);
+          // Auto-scan: no button press needed when a project is already set,
+          // picked from recent, chosen in the folder picker, or typed.
+          if ($('path').value) scan();
+          let pathTimer = null;
+          $('path').addEventListener('input', () => {
+            clearTimeout(pathTimer);
+            pathTimer = setTimeout(() => { if ($('path').value.trim()) scan(); }, 900);
+          });
           async function initProject(){
             try{ const j = await api('/api/init', {path:$('path').value}); $('status').textContent = j.message; renderRecent(j.recent); }
             catch(e){ showError(e); }
