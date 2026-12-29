@@ -667,7 +667,8 @@ public static class Ui
             <input type="text" id="path" value="__START_PATH__" dir="ltr">
             <button class="secondary" id="pickFolder" style="display:none" onclick="pickFolderDesktop()">انتخاب پوشه</button>
             <button class="secondary" onclick="initProject()">آماده‌سازی پروژه</button>
-            <button class="secondary" title="اسکن دوباره (میانبر)" onclick="scan()">↻ اسکن دوباره</button>
+            <button onclick="scan()">اسکن فایل‌ها</button>
+            <span class="muted">اسکن هنگام انتخاب پروژه خودکار انجام می‌شود؛ این دکمه برای اسکن دستی دوباره است.</span>
             <p class="muted" id="scanInfo"></p>
             <div class="muted" id="skippedInfo"></div>
             <label>جستجو در فایل‌ها</label>
