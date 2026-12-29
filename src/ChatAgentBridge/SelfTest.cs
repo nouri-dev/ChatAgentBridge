@@ -693,7 +693,8 @@ public static class SelfTest
 
             var related = Relations.Suggest(root, BridgeConfig.Load(root),
                 ["Models/Comment.cs"]);
-            Check("guidance suggests dependent controller with reason",
+            Check("guidance suggests dependent controller with reason [" +
+                    string.Join(",", related.Select(r => r.Path + ":" + r.Score)) + "]",
                 related.Any(r => r.Path.EndsWith("CommentsController.cs")
                     && r.Reason.Length > 0));
             Check("guidance never suggests selected or secret files",
