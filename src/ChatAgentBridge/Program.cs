@@ -36,6 +36,7 @@ public static class Program
                 "scan" => Commands.Scan(rest),
                 "pack" => Commands.Pack(rest),
                 "apply" => Commands.Apply(rest),
+                "continue" => Commands.Continue(rest),
                 "restore" => Commands.Restore(rest),
                 "ui" => Ui.Run(rest),
                 "selftest" => SelfTest.Run(),
@@ -59,7 +60,7 @@ public static class Program
     private static void PrintHelp()
     {
         Console.WriteLine("""
-            ChatAgentBridge 0.1 - work agent-style with a cheap web chatbot
+            ChatAgentBridge 0.5 - work agent-style with a cheap web chatbot
 
             Usage:
               chatbridge init    [projectPath]
@@ -69,8 +70,9 @@ public static class Program
                                  [--budget 30000] [--map-tokens 4000]
                                  [--out context-pack.md]
               chatbridge apply   [projectPath] --response reply.md
-                                 [--dry-run] [--yes]
+                                 [--dry-run] [--yes] [--task "what this was"]
                                  [--build "dotnet build"] [--test "dotnet test"]
+              chatbridge continue [projectPath] [--out CONTINUE_PROJECT.md]
               chatbridge restore [projectPath] [--backup 20261229-113000]
               chatbridge ui      [projectPath] [--port 5317]
               chatbridge selftest

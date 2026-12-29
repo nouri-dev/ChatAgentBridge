@@ -11,6 +11,10 @@ public static class SelfTest
     public static int Run()
     {
         var root = Path.Combine(Path.GetTempPath(), "chatbridge-selftest-" + Guid.NewGuid().ToString("N"));
+        // Keep the recent-projects registry inside the throwaway folder so
+        // selftest never touches the user's real registry.
+        var previousHome = Environment.GetEnvironmentVariable("CHATBRIDGE_HOME");
+        Environment.SetEnvironmentVariable("CHATBRIDGE_HOME", Path.Combine(root, "bridge-home"));
         Directory.CreateDirectory(Path.Combine(root, "Controllers"));
         Directory.CreateDirectory(Path.Combine(root, "Models"));
         try
@@ -215,8 +219,12 @@ public static class SelfTest
             {
                 path = root, response = previewReply, confirm = true, previewHash = guardHash,
             }));
+            // Decode the JSON error: the payload text itself may escape
+            // Persian, the decoded message must carry the refusal reason.
+            var guardError = System.Text.Json.JsonDocument.Parse(guardApply.Payload)
+                .RootElement.GetProperty("error").GetString() ?? "";
             Check("apply is refused when file changed after preview",
-                guardApply.Status == 400 && guardApply.Payload.Contains("پیش‌نمایش"));
+                guardApply.Status == 400 && guardError.Contains("پیش‌نمایش"));
 
             var errorPack = Commands.BuildErrorPack(
                 "dotnet build", 1, "line1\nerror CS1002: ; expected\n",
@@ -227,6 +235,74 @@ public static class SelfTest
                 && errorPack.Contains("<<<SEARCH>>>")
                 && errorPack.Contains("error CS1002"));
 
+            // ---- v0.5 checks ------------------------------------------------
+            Check("init creates project memory templates",
+                File.Exists(ProjectMemory.DecisionsPath(root))
+                && File.Exists(ProjectMemory.HistoryPath(root)));
+            File.AppendAllText(ProjectMemory.DecisionsPath(root),
+                "- **2026-12-29** — دیتابیس SQL Server است\n");
+            Commands.Init([root]);
+            Check("init never overwrites project memory",
+                File.ReadAllText(ProjectMemory.DecisionsPath(root)).Contains("SQL Server"));
+
+            RecentProjects.Register(root);
+            RecentProjects.Register(root);
+            for (var i = 0; i < 11; i++)
+                RecentProjects.Register(Path.Combine(root, "other-" + i));
+            var recent = RecentProjects.Load();
+            Check("recent projects dedupe, cap at 10, newest first",
+                recent.Count == 10
+                && recent[0].Path.EndsWith("other-10")
+                && recent.Select(e => e.Path).Distinct().Count() == recent.Count);
+
+            var memoryPackPath = Path.Combine(root, "memory-pack.md");
+            Commands.Pack([root, "--task", "Comment pinning",
+                "--files", "Models/Comment.cs", "--out", memoryPackPath]);
+            var memoryPack = File.ReadAllText(memoryPackPath);
+            Check("pack includes decisions, history and anti-duplicate rules",
+                memoryPack.Contains("SQL Server")
+                && memoryPack.Contains("Recent task history")
+                && memoryPack.Contains("Before creating a new class"));
+
+            var historyBefore = File.ReadAllText(ProjectMemory.HistoryPath(root));
+            var pinReply = Path.Combine(root, "pin-reply.md");
+            File.WriteAllText(pinReply,
+                "<<<FILE Models/Comment.cs>>>\n<<<SEARCH>>>\n    public bool Reviewed { get; set; }\n<<<REPLACE>>>\n    public bool Reviewed { get; set; }\n    public bool Pinned { get; set; }\n<<<END>>>\n");
+            Check("apply appends a task history entry",
+                Commands.Apply([root, "--response", pinReply, "--yes",
+                    "--no-build", "--no-test", "--task", "Pin comments"]) == 0
+                && File.ReadAllText(ProjectMemory.HistoryPath(root)).Length > historyBefore.Length
+                && File.ReadAllText(ProjectMemory.HistoryPath(root)).Contains("Pin comments"));
+
+            var continuePath = Path.Combine(root, "CONTINUE_PROJECT.md");
+            Check("continue pack has context, decisions, history, map, no secrets",
+                Commands.Continue([root, "--out", continuePath]) == 0
+                && File.ReadAllText(continuePath).Contains("Project decisions")
+                && File.ReadAllText(continuePath).Contains("SQL Server")
+                && File.ReadAllText(continuePath).Contains("Pin comments")
+                && File.ReadAllText(continuePath).Contains("CommentsController")
+                && !File.ReadAllText(continuePath).Contains("hunter2secret")
+                && !File.ReadAllText(continuePath).Contains("sk-1234567890"));
+
+            Check("decision endpoint refuses without token",
+                UiPost("/api/decision",
+                    UiBody(new { path = root, text = "x" }), token: null).Status == 403);
+            var decisionPost = UiPost("/api/decision",
+                UiBody(new { path = root, text = "رابط کاربری فارسی می‌ماند" }));
+            Check("decision endpoint appends to project memory",
+                decisionPost.Status == 200
+                && File.ReadAllText(ProjectMemory.DecisionsPath(root))
+                    .Contains("رابط کاربری فارسی"));
+
+            var tabPage = Ui.Handle("GET", "/?token=" + uiToken, "", root, uiToken,
+                host: "127.0.0.1:5317");
+            Check("ui page has tabs, recent projects and memory panel",
+                tabPage.Status == 200
+                && tabPage.Payload.Contains("حافظه و ادامه")
+                && tabPage.Payload.Contains("پروژه‌های اخیر")
+                && tabPage.Payload.Contains("بستهٔ ادامهٔ کار")
+                && !tabPage.Payload.Contains("__RECENT__"));
+
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
                 && Util.EstimateTokens("") == 0);
@@ -236,6 +312,7 @@ public static class SelfTest
         }
         finally
         {
+            Environment.SetEnvironmentVariable("CHATBRIDGE_HOME", previousHome);
             try { Directory.Delete(root, recursive: true); } catch { /* best effort */ }
         }
     }

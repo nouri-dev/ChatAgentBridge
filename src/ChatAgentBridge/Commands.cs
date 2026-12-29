@@ -45,16 +45,24 @@ public static class Commands
             # **/*.min.js
             """);
 
+        // Project memory: decisions + task history (never overwritten).
+        var hadDecisions = File.Exists(ProjectMemory.DecisionsPath(root));
+        var hadHistory = File.Exists(ProjectMemory.HistoryPath(root));
+        ProjectMemory.EnsureTemplates(root);
+        Console.WriteLine($"{(hadDecisions ? "kept   " : "created")} {ProjectMemory.DecisionsPath(root)}");
+        Console.WriteLine($"{(hadHistory ? "kept   " : "created")} {ProjectMemory.HistoryPath(root)}");
+
         // Make sure packs/backups can never be committed by accident.
         var gitignore = Path.Combine(root, ".gitignore");
         var existing = File.Exists(gitignore) ? File.ReadAllText(gitignore) : "";
-        var additions = new[] { ".chatbridge/", "context-pack.md", "repomix-output.*" }
+        var additions = new[] { ".chatbridge/", "context-pack.md", "CONTINUE_PROJECT.md", "repomix-output.*" }
             .Where(e => !existing.Contains(e)).ToList();
         if (additions.Count > 0)
             File.AppendAllText(gitignore,
                 (existing.EndsWith('\n') || existing.Length == 0 ? "" : "\n")
                 + string.Join("\n", additions) + "\n");
 
+        RecentProjects.Register(root);
         Console.WriteLine($"Initialized {dir}");
         Console.WriteLine("Next: fill .chatbridge/PROJECT_CONTEXT.md, then run: chatbridge pack . --task \"...\"");
         return 0;
@@ -91,6 +99,7 @@ public static class Commands
             foreach (var skipped in scan.Skipped)
                 Console.WriteLine($"  {skipped.RelativePath} — {skipped.Reason}");
         }
+        RecentProjects.Register(root);
         return 0;
     }
 
@@ -230,6 +239,21 @@ public static class Commands
             sb.AppendLine();
         }
 
+        // Project memory: decisions the AI must respect + recent history,
+        // so a fresh chatbot does not undo or redo previous work.
+        if (ProjectMemory.ReadDecisions(root) is { } decisions)
+        {
+            sb.AppendLine("## Project decisions (do not change these without asking)");
+            sb.AppendLine(decisions);
+            sb.AppendLine();
+        }
+        if (ProjectMemory.ReadHistory(root, count: 5) is { } history)
+        {
+            sb.AppendLine("## Recent task history");
+            sb.AppendLine(history);
+            sb.AppendLine();
+        }
+
         // Repo map (signatures only), capped by its own token budget.
         var map = new StringBuilder();
         foreach (var f in files)
@@ -309,6 +333,7 @@ public static class Commands
         if (tokens > budget)
             Console.WriteLine("WARNING: still over budget. Narrow --files or raise --budget deliberately.");
         Console.WriteLine("Paste the pack into your web chatbot, save its reply, then: chatbridge apply . --response reply.md");
+        RecentProjects.Register(root);
         return new PackResult(outPath, tokens, budget, skippedReport);
     }
 
@@ -422,6 +447,17 @@ public static class Commands
         - One block per change. Keep changes small and coherent.
         - Never output secrets, passwords, connection strings or API keys.
         - After the blocks you may add a short summary of what changed.
+
+        Anti-duplication rules (important):
+        - Before creating a new class, method or service, check the repository
+          map: if something similar already exists, extend and reuse it
+          instead of creating a duplicate.
+        - Follow the pattern of the most similar existing feature in the map.
+        - Do not touch files outside the scope of this task.
+        - Before deleting or changing a public contract (public method,
+          route, model shape), explain why in your summary.
+        - If information you need is missing, ask for the exact file instead
+          of guessing its content.
         """;
 
     // --------------------------------------------------------------- apply
@@ -463,17 +499,22 @@ public static class Commands
         var backup = Patcher.Apply(root, plan);
         Console.WriteLine($"Applied {plan.Count} change(s). Backup: {backup}");
         Console.WriteLine("Undo with: chatbridge restore .");
+        RecentProjects.Register(root);
 
         var build = a.Get("build") ?? config.Build;
         var test = a.Get("test") ?? config.Test;
         if (a.Has("no-build")) build = null;
         if (a.Has("no-test")) test = null;
 
+        void LogHistory(string result) => ProjectMemory.AppendHistory(
+            root, a.Get("task"), plan.Select(p => p.RelativePath), result);
+
         if (build is not null)
         {
             var exit = Util.RunShellCapture(build, root, out var buildLog);
             if (exit != 0)
             {
+                LogHistory($"ناموفق — Build شکست خورد (exit {exit})");
                 var errorPack = WriteErrorPack(root, build, exit, buildLog, plan);
                 Console.Error.WriteLine($"BUILD FAILED. Error pack written: {errorPack}");
                 Console.Error.WriteLine("Paste it into the chatbot for a fixing patch, or restore the backup.");
@@ -485,6 +526,7 @@ public static class Commands
             var exit = Util.RunShellCapture(test, root, out var testLog);
             if (exit != 0)
             {
+                LogHistory($"ناموفق — تست‌ها شکست خوردند (exit {exit})");
                 var errorPack = WriteErrorPack(root, test, exit, testLog, plan);
                 Console.Error.WriteLine($"TESTS FAILED. Error pack written: {errorPack}");
                 Console.Error.WriteLine("Paste it into the chatbot for a fixing patch, or restore the backup.");
@@ -492,7 +534,14 @@ public static class Commands
             }
         }
         if (build is not null || test is not null)
+        {
             Console.WriteLine("Build/test passed.");
+            LogHistory("موفق — Build/Test پاس شد");
+        }
+        else
+        {
+            LogHistory("اعمال شد — بدون Build/Test");
+        }
         return 0;
     }
 
@@ -530,6 +579,127 @@ public static class Commands
         File.WriteAllText(path, BuildErrorPack(
             command, exitCode, log, plan.Select(p => p.RelativePath)));
         return path;
+    }
+
+    // ------------------------------------------------------------ continue
+    public static int Continue(string[] args)
+    {
+        var a = new Args(args);
+        var root = Path.GetFullPath(a.ProjectPath);
+        var outPath = a.Get("out") ?? Path.Combine(root, "CONTINUE_PROJECT.md");
+        var pack = BuildContinuePack(root);
+        File.WriteAllText(outPath, pack);
+        Console.WriteLine($"Continue pack written: {outPath}");
+        Console.WriteLine($"Estimated tokens: {Util.EstimateTokens(pack):N0}");
+        Console.WriteLine("Paste it into a fresh chatbot (ChatGPT/Claude/Gemini) to continue without the old chat history.");
+        RecentProjects.Register(root);
+        return 0;
+    }
+
+    /// <summary>Everything a fresh chatbot needs to continue this project:
+    /// context, decisions, recent history, repo map and key files.
+    /// Same secret exclusions as a normal pack.</summary>
+    public static string BuildContinuePack(string root)
+    {
+        root = Path.GetFullPath(root);
+        var config = BridgeConfig.Load(root);
+        var scan = Scanner.ScanDetailed(root, config);
+        var contents = new Dictionary<string, string>();
+        var secretCount = scan.SecretFiles.Count;
+        foreach (var f in scan.Files)
+        {
+            var text = Scanner.ReadText(f);
+            if (Scanner.ContainsSecret(text)) { secretCount++; continue; }
+            contents[f.RelativePath] = text;
+        }
+        var files = scan.Files.Where(f => contents.ContainsKey(f.RelativePath)).ToList();
+
+        var sb = new StringBuilder();
+        sb.AppendLine("# Continue this project");
+        sb.AppendLine();
+        sb.AppendLine("""
+            You are taking over an existing project from another AI assistant.
+            Read everything below before suggesting changes. The repository map
+            shows what already exists: do not recreate existing classes,
+            methods or services; extend them. Do not change the recorded
+            project decisions without asking first. If you need a file that is
+            not included, name it and stop instead of guessing.
+
+            When you propose code changes, reply with ONLY patch blocks:
+
+            <<<FILE relative/path/to/File.cs>>>
+            <<<SEARCH>>>
+            exact existing text, copied character for character
+            <<<REPLACE>>>
+            new text
+            <<<END>>>
+
+            For a brand-new file use <<<CREATE relative/path>>> ... <<<END>>>.
+            SEARCH text must appear exactly once in that file. Never output
+            secrets, passwords, connection strings or API keys. Do not touch
+            files outside the task scope, and explain before deleting or
+            changing a public contract.
+            """);
+        sb.AppendLine();
+
+        var projectContext = Path.Combine(root, ".chatbridge", "PROJECT_CONTEXT.md");
+        if (File.Exists(projectContext))
+        {
+            sb.AppendLine("## Project context");
+            sb.AppendLine(Util.NormalizeNewlines(File.ReadAllText(projectContext)));
+            sb.AppendLine();
+        }
+        if (ProjectMemory.ReadDecisions(root, tokenCap: 2000) is { } decisions)
+        {
+            sb.AppendLine("## Project decisions (ask before changing any of these)");
+            sb.AppendLine(decisions);
+            sb.AppendLine();
+        }
+        if (ProjectMemory.ReadHistory(root, count: 10, tokenCap: 2500) is { } history)
+        {
+            sb.AppendLine("## Task history (most recent last)");
+            sb.AppendLine(history);
+            sb.AppendLine();
+        }
+
+        var keyFiles = files
+            .Select(f => (File: f,
+                Signatures: Scanner.Signatures(f, contents[f.RelativePath]).Count,
+                Tokens: Util.EstimateTokens(contents[f.RelativePath])))
+            .OrderByDescending(x => x.Signatures)
+            .ThenByDescending(x => x.Tokens)
+            .Take(15)
+            .ToList();
+        if (keyFiles.Count > 0)
+        {
+            sb.AppendLine("## Key files (most declarations first)");
+            foreach (var k in keyFiles)
+                sb.AppendLine($"- {k.File.RelativePath} ({k.Signatures} declarations, ~{k.Tokens:N0} tokens)");
+            sb.AppendLine();
+        }
+
+        var map = new StringBuilder();
+        foreach (var f in files)
+        {
+            var sigs = Scanner.Signatures(f, contents[f.RelativePath]);
+            if (sigs.Count == 0) continue;
+            var chunk = $"### {f.RelativePath}\n" + string.Join("\n", sigs) + "\n";
+            if (Util.EstimateTokens(map.ToString() + chunk) > 4000) break;
+            map.Append(chunk);
+        }
+        if (map.Length > 0)
+        {
+            sb.AppendLine("## Repository map (signatures only, bodies omitted)");
+            sb.Append(map);
+            sb.AppendLine();
+        }
+
+        sb.AppendLine("## Not included");
+        sb.AppendLine($"- {secretCount} secret-looking file(s) were excluded entirely; never ask for their values.");
+        sb.AppendLine($"- {scan.Skipped.Count} file(s) were skipped (too large, links or unreadable folders).");
+        sb.AppendLine();
+        sb.AppendLine("Confirm you understood the project, then wait for the next task.");
+        return sb.ToString();
     }
 
     // ------------------------------------------------------------- restore

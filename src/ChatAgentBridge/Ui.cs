@@ -144,6 +144,8 @@ public static class Ui
                     return Forbidden("missing or bad token; open the link printed in the console");
                 return (200, "text/html; charset=utf-8",
                     Page.Replace("__START_PATH__", JsonEncoded(startPath))
+                        .Replace("__RECENT__", JsonSerializer.Serialize(
+                            RecentProjects.Load().Select(e => new { path = e.Path, name = e.Name })))
                         .Replace("__TOKEN__", token));
             }
 
@@ -164,14 +166,24 @@ public static class Ui
 
             switch (path)
             {
+                case "/api/recent":
+                {
+                    return Ok(new { recent = RecentList() });
+                }
                 case "/api/init":
                 {
                     Commands.Init([project]);
-                    return Ok(new { ok = true, message = "Initialized .chatbridge in the project." });
+                    return Ok(new
+                    {
+                        ok = true,
+                        message = "پروژه آماده شد؛ حافظهٔ پروژه هم در .chatbridge ساخته شد.",
+                        recent = RecentList(),
+                    });
                 }
                 case "/api/scan":
                 {
                     var scan = Scanner.ScanDetailed(project, config);
+                    RecentProjects.Register(project);
                     var files = scan.Files
                         .Select(f => new
                         {
@@ -187,6 +199,7 @@ public static class Ui
                         skipped = scan.Skipped
                             .Select(x => new { path = x.RelativePath, reason = x.Reason })
                             .ToList(),
+                        recent = RecentList(),
                     });
                 }
                 case "/api/pack":
@@ -212,6 +225,7 @@ public static class Ui
                         tokens = Util.EstimateTokens(pack),
                         budget,
                         skipped = result.Skipped,
+                        recent = RecentList(),
                     });
                 }
                 case "/api/preview":
@@ -240,21 +254,30 @@ public static class Ui
                             "Reply changed after preview (or no preview was taken). Preview again, then apply.");
                     }
                     var backup = Patcher.Apply(project, plan);
+                    RecentProjects.Register(project);
                     var log = new StringBuilder();
                     log.AppendLine($"Applied {plan.Count} change(s). Backup: {backup}");
                     var exit = 0;
                     string? failedCommand = null;
+                    var ranAny = false;
                     if (GetBool(root, "build") && config.Build is not null)
                     {
+                        ranAny = true;
                         exit = RunCapture(config.Build, project, log);
                         if (exit != 0) failedCommand = config.Build;
                     }
                     if (exit == 0 && GetBool(root, "test") && config.Test is not null)
                     {
+                        ranAny = true;
                         exit = RunCapture(config.Test, project, log);
                         if (exit != 0) failedCommand = config.Test;
                     }
                     log.AppendLine(exit == 0 ? "Done." : $"Command failed with exit code {exit}.");
+                    ProjectMemory.AppendHistory(project, GetString(root, "task"),
+                        plan.Select(x => x.RelativePath),
+                        exit != 0 ? $"ناموفق — Build/Test شکست خورد (exit {exit})"
+                        : ranAny ? "موفق — Build/Test پاس شد"
+                        : "اعمال شد — بدون Build/Test");
                     var errorPack = failedCommand is null
                         ? null
                         : Commands.BuildErrorPack(failedCommand, exit, log.ToString(),
@@ -265,6 +288,25 @@ public static class Ui
                         exitCode = exit,
                         log = log.ToString(),
                         errorPack,
+                        recent = RecentList(),
+                    });
+                }
+                case "/api/decision":
+                {
+                    var text = GetString(root, "text")
+                        ?? throw new BridgeException("متن تصمیم خالی است.");
+                    ProjectMemory.AppendDecision(project, text);
+                    return Ok(new { ok = true, message = "تصمیم در حافظهٔ پروژه ثبت شد." });
+                }
+                case "/api/continue":
+                {
+                    var pack = Commands.BuildContinuePack(project);
+                    RecentProjects.Register(project);
+                    return Ok(new
+                    {
+                        pack,
+                        tokens = Util.EstimateTokens(pack),
+                        recent = RecentList(),
                     });
                 }
                 case "/api/restore":
@@ -362,7 +404,19 @@ public static class Ui
     private static (int, string, string) Ok(object value) =>
         (200, "application/json; charset=utf-8", Json(value));
 
-    private static string Json(object value) => JsonSerializer.Serialize(value);
+    private static List<object> RecentList() =>
+        RecentProjects.Load()
+            .Select(e => (object)new { path = e.Path, name = e.Name, lastUsed = e.LastUsed })
+            .ToList();
+
+    // Relaxed escaping keeps Persian error messages readable instead of
+    // \uXXXX sequences (the default encoder escapes all non-ASCII).
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    private static string Json(object value) => JsonSerializer.Serialize(value, JsonOptions);
 
     private static string JsonEncoded(string value) =>
         JsonSerializer.Serialize(value)[1..^1];
@@ -409,15 +463,31 @@ public static class Ui
           pre{background:#05101f;border:1px solid var(--line);border-radius:9px;padding:12px;overflow:auto;direction:ltr;text-align:left;font-size:12px;max-height:340px;white-space:pre-wrap}
           .del{color:#ff8f8f}.add{color:var(--lime)} .muted{color:var(--muted);font-size:13px}
           .step{display:inline-block;background:var(--blue);color:#fff;border-radius:50%;width:24px;height:24px;text-align:center;line-height:24px;margin-inline-end:8px}
+          nav.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0 4px}
+          nav.tabs button{background:var(--card);color:var(--muted);border:1px solid var(--line);margin:0}
+          nav.tabs button.active{background:var(--lime);color:#10240a;border-color:var(--lime)}
+          .panel{display:none}.panel.active{display:block}
+          .chips{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+          .chip{background:#081a2e;color:var(--text);border:1px solid var(--line);border-radius:999px;padding:6px 14px;margin:0;font-weight:normal}
+          .chip:hover{border-color:var(--lime)}
         </style>
         </head>
         <body>
         <main>
           <h1>Chat<span>Agent</span>Bridge</h1>
           <p class="muted">با چت‌بات ارزان مثل ایجنت کار کن: بستهٔ Context بساز، در چت‌بات پیست کن، پاسخ را برگردان، Diff را ببین و با تأیید خودت اعمال کن. هیچ چیزی خودکار ارسال نمی‌شود.</p>
+          <p class="muted" id="status"></p>
+          <nav class="tabs">
+            <button id="tabbtn-project" class="active" onclick="showTab('project')">پروژه و اسکن</button>
+            <button id="tabbtn-pack" onclick="showTab('pack')">ساخت بسته</button>
+            <button id="tabbtn-review" onclick="showTab('review')">بررسی تغییرات</button>
+            <button id="tabbtn-memory" onclick="showTab('memory')">حافظه و ادامه</button>
+          </nav>
 
-          <section class="card">
+          <section class="card panel active" id="panel-project">
             <h2><span class="step">۱</span>پروژه</h2>
+            <label>پروژه‌های اخیر</label>
+            <div class="chips" id="recent"></div>
             <label>مسیر پوشهٔ پروژه</label>
             <input type="text" id="path" value="__START_PATH__" dir="ltr">
             <button class="secondary" onclick="initProject()">آماده‌سازی پروژه</button>
@@ -429,7 +499,7 @@ public static class Ui
             <div id="files"><span class="muted">اول اسکن کن.</span></div>
           </section>
 
-          <section class="card">
+          <section class="card panel" id="panel-pack">
             <h2><span class="step">۲</span>ساخت بسته برای چت‌بات</h2>
             <label>کاری که می‌خواهی انجام شود (فارسی هم می‌شود؛ مثلاً «تأیید نظرات کاربران»)</label>
             <input type="text" id="task" placeholder="Add Approved flag to Comment model and admin approve action">
@@ -443,22 +513,33 @@ public static class Ui
             <textarea id="packText" placeholder="بستهٔ Context اینجا می‌آید؛ کپی کن و در ChatGPT / Claude / Gemini پیست کن."></textarea>
           </section>
 
-          <section class="card">
+          <section class="card panel" id="panel-review">
             <h2><span class="step">۳</span>پاسخ چت‌بات</h2>
             <label>پاسخ کامل چت‌بات را اینجا پیست کن</label>
             <textarea id="reply" oninput="previewHash='';$('diff').innerHTML='';" placeholder="<<<FILE Models/Comment.cs>>> ..."></textarea>
             <button class="secondary" onclick="preview()">پیش‌نمایش تغییرات</button>
             <div id="diff"></div>
-          </section>
-
-          <section class="card">
-            <h2><span class="step">۴</span>اعمال</h2>
+            <h2 style="margin-top:18px"><span class="step">۴</span>اعمال</h2>
             <label><input type="checkbox" id="build" checked> بعد از اعمال Build بگیر</label>
             <label><input type="checkbox" id="test" checked> تست‌ها را اجرا کن</label>
             <button onclick="applyPatch()">تأیید و اعمال تغییرات</button>
             <button class="secondary" onclick="restore()">برگرداندن آخرین پشتیبان</button>
             <button class="secondary" id="copyError" style="display:none" onclick="copyErrorPack()">کپی بستهٔ خطا برای چت‌بات</button>
             <pre id="log"></pre>
+          </section>
+
+          <section class="card panel" id="panel-memory">
+            <h2>حافظهٔ پروژه و ادامهٔ کار با چت‌بات دیگر</h2>
+            <p class="muted">تصمیم‌های مهم در <span dir="ltr">.chatbridge/DECISIONS.md</span> ثبت می‌شوند و در هر بسته به چت‌بات گفته می‌شود؛ تاریخچهٔ کارها هم بعد از هر اعمال خودکار در <span dir="ltr">TASK_HISTORY.md</span> نوشته می‌شود.</p>
+            <label>تصمیم جدید (مثلاً: «دیتابیس SQL Server است و عوض نمی‌شود»)</label>
+            <input type="text" id="decision" placeholder="تصمیمی که چت‌بات نباید بدون اجازه عوض کند">
+            <button class="secondary" onclick="addDecision()">ثبت تصمیم</button>
+            <p class="muted" id="decisionInfo"></p>
+            <label>بستهٔ ادامهٔ کار: برای وقتی می‌خواهی با یک چت‌بات تازه ادامه بدهی</label>
+            <button onclick="continuePack()">ساخت بستهٔ ادامهٔ کار</button>
+            <button class="secondary" onclick="copyContinue()">کپی بستهٔ ادامه</button>
+            <p class="muted" id="continueInfo"></p>
+            <textarea id="continueText" placeholder="بستهٔ ادامهٔ کار اینجا می‌آید؛ کپی کن و در چت‌بات جدید پیست کن."></textarea>
           </section>
         </main>
         <script>
@@ -473,9 +554,23 @@ public static class Ui
             if (!r.ok) throw new Error(j.error || r.status);
             return j;
           }
-          function showError(e){ $('log').textContent = 'خطا: ' + e.message; }
+          function showError(e){ $('status').textContent = 'خطا: ' + e.message; $('log').textContent = 'خطا: ' + e.message; }
+          function showTab(name){
+            for (const t of ['project','pack','review','memory']) {
+              $('panel-' + t).classList.toggle('active', t === name);
+              $('tabbtn-' + t).classList.toggle('active', t === name);
+            }
+          }
+          function renderRecent(list){
+            if (!list) return;
+            $('recent').innerHTML = list.length
+              ? list.map(r => '<button class="chip" title="' + escapeHtml(r.path) + '" onclick="pickProject(this)" data-path="' + escapeHtml(r.path) + '">' + escapeHtml(r.name) + '</button>').join('')
+              : '<span class="muted">هنوز پروژه‌ای ثبت نشده؛ مسیر را وارد و اسکن کن.</span>';
+          }
+          function pickProject(btn){ $('path').value = btn.dataset.path; $('status').textContent = 'پروژه انتخاب شد؛ حالا اسکن کن.'; }
+          renderRecent(__RECENT__);
           async function initProject(){
-            try{ const j = await api('/api/init', {path:$('path').value}); $('log').textContent = j.message; }
+            try{ const j = await api('/api/init', {path:$('path').value}); $('status').textContent = j.message; renderRecent(j.recent); }
             catch(e){ showError(e); }
           }
           async function scan(){
@@ -486,7 +581,7 @@ public static class Ui
               $('skippedInfo').innerHTML = (j.skipped && j.skipped.length)
                 ? 'ردشده‌ها:<br>' + j.skipped.map(x => escapeHtml(x.path) + ' — ' + escapeHtml(x.reason)).join('<br>')
                 : '';
-              renderFiles();
+              renderFiles(); renderRecent(j.recent);
             }catch(e){ showError(e); }
           }
           function renderFiles(){
@@ -506,6 +601,7 @@ public static class Ui
               $('packSkipped').innerHTML = (j.skipped && j.skipped.length)
                 ? 'کامل نیامده‌اند:<br>' + j.skipped.map(x => escapeHtml(x)).join('<br>')
                 : '';
+              renderRecent(j.recent);
             }catch(e){ showError(e); }
           }
           async function copyPack(){
@@ -531,10 +627,11 @@ public static class Ui
             if (!confirm('تغییرات پیش‌نمایش‌شده اعمال شود؟ از فایل‌های قبلی پشتیبان گرفته می‌شود.')) return;
             try{
               const j = await api('/api/apply', {path:$('path').value, response:$('reply').value,
-                confirm:true, previewHash, build:$('build').checked, test:$('test').checked});
+                confirm:true, previewHash, task:$('task').value, build:$('build').checked, test:$('test').checked});
               $('log').textContent = j.log;
               errorPack = j.errorPack || '';
               $('copyError').style.display = errorPack ? '' : 'none';
+              renderRecent(j.recent);
             }catch(e){ showError(e); }
           }
           async function copyErrorPack(){
@@ -545,6 +642,25 @@ public static class Ui
             if (!confirm('آخرین پشتیبان برگردانده شود؟')) return;
             try{ const j = await api('/api/restore', {path:$('path').value}); $('log').textContent = j.message; }
             catch(e){ showError(e); }
+          }
+          async function addDecision(){
+            try{
+              const j = await api('/api/decision', {path:$('path').value, text:$('decision').value});
+              $('decision').value = '';
+              $('decisionInfo').textContent = j.message;
+            }catch(e){ showError(e); }
+          }
+          async function continuePack(){
+            try{
+              const j = await api('/api/continue', {path:$('path').value});
+              $('continueText').value = j.pack;
+              $('continueInfo').textContent = 'حدود ' + j.tokens.toLocaleString() + ' توکن. کپی کن و در چت‌بات جدید پیست کن تا از همان‌جا ادامه بدهد.';
+              renderRecent(j.recent);
+            }catch(e){ showError(e); }
+          }
+          async function copyContinue(){
+            await navigator.clipboard.writeText($('continueText').value);
+            $('continueInfo').textContent = 'کپی شد. حالا در چت‌بات جدید پیست کن.';
           }
         </script>
         </body>

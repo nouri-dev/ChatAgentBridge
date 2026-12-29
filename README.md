@@ -31,8 +31,9 @@ dotnet run --project src/ChatAgentBridge -- ui "D:\my website\AmirPortfolio"
 
 مرورگر روی `http://127.0.0.1:5317` با یک توکن تصادفی مخصوص همان اجرا باز
 می‌شود؛ فقط روی کامپیوتر خودت است، از بیرون قابل دسترسی نیست و لینک توکن‌دار
-را نباید به کسی بدهی. چهار قدم دارد: انتخاب پروژه و فایل‌ها، ساخت و کپی
-بسته، پیست پاسخ چت‌بات و دیدن Diff، تأیید و اعمال با Build/Test.
+را نباید به کسی بدهی. چهار تب دارد: «پروژه و اسکن» (با پروژه‌های اخیر،
+بدون تایپ دوبارهٔ مسیر)، «ساخت بسته»، «بررسی تغییرات» (پیست پاسخ، Diff،
+تأیید و اعمال با Build/Test) و «حافظه و ادامه».
 
 ### خط فرمان
 
@@ -43,6 +44,12 @@ dotnet run --project src/ChatAgentBridge -- init "D:\my website\AmirPortfolio"
 
 بعد فایل `.chatbridge/PROJECT_CONTEXT.md` داخل پروژه‌ات را یک بار پر کن
 (معماری، قراردادها، دستور Build/Test؛ کوتاه نگهش دار).
+
+حافظهٔ پروژه هم داخل همان پوشه است: `DECISIONS.md` برای تصمیم‌هایی که
+چت‌بات نباید بدون اجازه عوض کند (از تب «حافظه و ادامه» هم می‌توانی اضافه
+کنی) و `TASK_HISTORY.md` که بعد از هر اعمال، موفق یا ناموفق، خودکار ثبت
+می‌شود. هر دو در بستهٔ Context به چت‌بات گفته می‌شوند تا کار قبلی را
+دوباره نسازد یا خراب نکند.
 
 ### ۱) ساخت بستهٔ Context برای یک کار
 
@@ -91,6 +98,9 @@ dotnet run --project src/ChatAgentBridge -- scan "D:\my website\AmirPortfolio"
 # فقط پیش‌نمایش، بدون تغییر
 dotnet run --project src/ChatAgentBridge -- apply . --response reply.md --dry-run
 
+# بستهٔ ادامهٔ کار برای یک چت‌بات تازه (بدون تاریخچهٔ چت قبلی)
+dotnet run --project src/ChatAgentBridge -- continue "D:\my website\AmirPortfolio"
+
 # تست خود ابزار
 dotnet run --project src/ChatAgentBridge -- selftest
 ```
@@ -113,6 +123,10 @@ dotnet run --project src/ChatAgentBridge -- selftest
   با هرس پوشه‌های bin/obj/node_modules، قفل تغییر فایل بین Preview و
   Apply و بستهٔ آمادهٔ خطای Build/Test برای چت‌بات (دکمهٔ «کپی بستهٔ خطا»
   در رابط گرافیکی و `.chatbridge/error-pack.md` در خط فرمان)
+- [x] v0.5 پروژه‌های اخیر (بدون تایپ دوبارهٔ مسیر)، حافظهٔ پروژه
+  (`DECISIONS.md` + تاریخچهٔ خودکار `TASK_HISTORY.md` داخل هر بسته)،
+  بستهٔ ادامهٔ کار برای چت‌بات تازه (`continue` و دکمهٔ «بستهٔ ادامهٔ
+  کار»)، قوانین ضدتکرار در دستورهای بسته و رابط گرافیکی تب‌دار
 - [ ] Preset برای هر بخش پروژه (مثلاً articles، comments، admin)
 - [ ] نصب‌کنندهٔ ویندوز و آیکون دسکتاپ
 
