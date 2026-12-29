@@ -691,6 +691,15 @@ public static class SelfTest
                 Enumerable.Range(0, 20).All(i =>
                     historyText.Contains($"concurrent-{i}")));
 
+            var related = Relations.Suggest(root, BridgeConfig.Load(root),
+                ["Models/Comment.cs"]);
+            Check("guidance suggests dependent controller with reason",
+                related.Any(r => r.Path.EndsWith("CommentsController.cs")
+                    && r.Reason.Length > 0));
+            Check("guidance never suggests selected or secret files",
+                related.All(r => r.Path != "Models/Comment.cs"
+                    && !r.Path.Contains("appsettings") && !r.Path.Contains(".env")));
+
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
                 && Util.EstimateTokens("") == 0);

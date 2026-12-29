@@ -228,6 +228,14 @@ public static class Ui
                         profile = config.Profile ?? "generic",
                     });
                 }
+                case "/api/related":
+                {
+                    var selected = GetStringArray(root, "files");
+                    var related = Relations.Suggest(project, config, selected)
+                        .Select(r => new { path = r.Path, reason = r.Reason, tokens = r.Tokens })
+                        .ToList();
+                    return Ok(new { related });
+                }
                 case "/api/pack":
                 {
                     var task = GetString(root, "task")
@@ -664,7 +672,13 @@ public static class Ui
             <div class="muted" id="skippedInfo"></div>
             <label>جستجو در فایل‌ها</label>
             <input type="text" id="filter" oninput="renderFiles()">
-            <div id="files"><span class="muted">اول اسکن کن.</span></div>
+            <div id="files" onchange="suggestRelated()"><span class="muted">اول اسکن کن.</span></div>
+            <div id="relatedBox" style="display:none;margin-top:10px">
+              <b>فایل‌های وابستهٔ پیشنهادی</b>
+              <span class="muted">— این‌ها به انتخابت وصل‌اند؛ اضافه‌کردنشان بسته را کامل‌تر می‌کند.</span>
+              <div id="relatedList"></div>
+              <button class="secondary" onclick="addAllRelated()">افزودن همهٔ پیشنهادها</button>
+            </div>
           </section>
 
           <section class="card panel" id="panel-pack">
@@ -830,6 +844,37 @@ public static class Ui
               .map(f => '<label><input type="checkbox" value="' + f.path + '"' + (checked.has(f.path)?' checked':'') + '> ' + f.path + '<span class="tok">' + f.tokens.toLocaleString() + '</span></label>')
               .join('') || '<span class="muted">فایلی نیست.</span>';
           }
+          let relatedTimer = null, lastRelated = [];
+          function suggestRelated(){
+            clearTimeout(relatedTimer);
+            relatedTimer = setTimeout(async () => {
+              const files = [...document.querySelectorAll('#files input:checked')].map(x=>x.value);
+              if (!files.length) { $('relatedBox').style.display='none'; return; }
+              try{
+                const j = await api('/api/related', {path:$('path').value, files});
+                lastRelated = j.related || [];
+                $('relatedBox').style.display = lastRelated.length ? '' : 'none';
+                $('relatedList').innerHTML = lastRelated.map(r =>
+                  '<div class="card" style="margin:6px 0;padding:8px">' +
+                  '<b dir="ltr">' + escapeHtml(r.path) + '</b> <span class="tok">' + r.tokens.toLocaleString() + ' توکن</span><br>' +
+                  '<span class="muted">' + escapeHtml(r.reason) + '</span> ' +
+                  '<button class="secondary" onclick="addRelated(this)" data-path="' + escapeHtml(r.path) + '">افزودن</button></div>'
+                ).join('');
+              }catch(e){ /* guidance is optional; stay quiet */ }
+            }, 400);
+          }
+          function tickFile(path){
+            const box = [...document.querySelectorAll('#files input')].find(x=>x.value===path);
+            if (box) box.checked = true;
+            else {
+              const label = document.createElement('label');
+              label.innerHTML = '<input type="checkbox" checked> ' + escapeHtml(path);
+              label.querySelector('input').value = path;
+              $('files').prepend(label);
+            }
+          }
+          function addRelated(btn){ tickFile(btn.dataset.path); suggestRelated(); }
+          function addAllRelated(){ lastRelated.forEach(r=>tickFile(r.path)); suggestRelated(); }
           async function pack(){
             try{
               const files = [...document.querySelectorAll('#files input:checked')].map(x=>x.value);
