@@ -99,8 +99,16 @@ public static class Relations
             }
         }
 
+        // Code files outrank docs/packs that merely mention a type name.
+        int Weight(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".cs" or ".cshtml" or ".razor" => 30,
+            ".js" or ".ts" or ".css" => 15,
+            ".md" or ".txt" => -40,
+            _ => 0,
+        };
         return scores
-            .OrderByDescending(kv => kv.Value.Score)
+            .OrderByDescending(kv => kv.Value.Score + Weight(kv.Key))
             .Take(max)
             .Select(kv => new RelatedFile(kv.Key,
                 string.Join("؛ ", kv.Value.Reasons.Take(2)), kv.Value.Score,
