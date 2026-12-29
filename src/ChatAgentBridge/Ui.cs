@@ -171,7 +171,8 @@ public static class Ui
                 }
                 case "/api/scan":
                 {
-                    var files = Scanner.Scan(project, config)
+                    var scan = Scanner.ScanDetailed(project, config);
+                    var files = scan.Files
                         .Select(f => new
                         {
                             path = f.RelativePath,
@@ -179,7 +180,14 @@ public static class Ui
                         })
                         .OrderByDescending(f => f.tokens)
                         .ToList();
-                    return Ok(new { files, totalTokens = files.Sum(f => f.tokens) });
+                    return Ok(new
+                    {
+                        files,
+                        totalTokens = files.Sum(f => f.tokens),
+                        skipped = scan.Skipped
+                            .Select(x => new { path = x.RelativePath, reason = x.Reason })
+                            .ToList(),
+                    });
                 }
                 case "/api/pack":
                 {
@@ -196,9 +204,15 @@ public static class Ui
                         packArgs.Add("--files");
                         packArgs.Add(string.Join(",", selected));
                     }
-                    Commands.Pack(packArgs.ToArray());
+                    var result = Commands.PackCore(packArgs.ToArray());
                     var pack = File.ReadAllText(outFile);
-                    return Ok(new { pack, tokens = Util.EstimateTokens(pack), budget });
+                    return Ok(new
+                    {
+                        pack,
+                        tokens = Util.EstimateTokens(pack),
+                        budget,
+                        skipped = result.Skipped,
+                    });
                 }
                 case "/api/preview":
                 {
@@ -206,28 +220,52 @@ public static class Ui
                     return Ok(new
                     {
                         changes = plan.Select(Describe).ToList(),
-                        previewHash = PreviewHash(project, GetString(root, "response") ?? ""),
+                        previewHash = PreviewHash(project, GetString(root, "response") ?? "", plan),
                     });
                 }
                 case "/api/apply":
                 {
                     if (!GetBool(root, "confirm"))
                         throw new BridgeException("Apply needs explicit confirmation.");
-                    var expectedHash = PreviewHash(project, GetString(root, "response") ?? "");
-                    if (!TokenEquals(GetString(root, "previewHash"), expectedHash))
+                    var plan = PlanFrom(project, root);
+                    var expectedHash = PreviewHash(project, GetString(root, "response") ?? "", plan);
+                    var provided = GetString(root, "previewHash") ?? "";
+                    if (!TokenEquals(provided, expectedHash))
+                    {
+                        var replyPart = expectedHash.Split('.')[0];
+                        if (provided.StartsWith(replyPart + ".", StringComparison.Ordinal))
+                            throw new BridgeException(
+                                "فایل پروژه بعد از پیش‌نمایش تغییر کرده است؛ دوباره پیش‌نمایش بگیر و بعد اعمال کن.");
                         throw new BridgeException(
                             "Reply changed after preview (or no preview was taken). Preview again, then apply.");
-                    var plan = PlanFrom(project, root);
+                    }
                     var backup = Patcher.Apply(project, plan);
                     var log = new StringBuilder();
                     log.AppendLine($"Applied {plan.Count} change(s). Backup: {backup}");
                     var exit = 0;
+                    string? failedCommand = null;
                     if (GetBool(root, "build") && config.Build is not null)
+                    {
                         exit = RunCapture(config.Build, project, log);
+                        if (exit != 0) failedCommand = config.Build;
+                    }
                     if (exit == 0 && GetBool(root, "test") && config.Test is not null)
+                    {
                         exit = RunCapture(config.Test, project, log);
+                        if (exit != 0) failedCommand = config.Test;
+                    }
                     log.AppendLine(exit == 0 ? "Done." : $"Command failed with exit code {exit}.");
-                    return Ok(new { ok = exit == 0, exitCode = exit, log = log.ToString() });
+                    var errorPack = failedCommand is null
+                        ? null
+                        : Commands.BuildErrorPack(failedCommand, exit, log.ToString(),
+                            plan.Select(x => x.RelativePath));
+                    return Ok(new
+                    {
+                        ok = exit == 0,
+                        exitCode = exit,
+                        log = log.ToString(),
+                        errorPack,
+                    });
                 }
                 case "/api/restore":
                 {
@@ -267,9 +305,19 @@ public static class Ui
         };
     }
 
-    private static string PreviewHash(string project, string response) =>
-        Convert.ToHexString(SHA256.HashData(
-            Encoding.UTF8.GetBytes(project + "\n" + response))).ToLowerInvariant();
+    /// <summary>Binds apply to both the previewed reply and the on-disk
+    /// content of every target file at preview time.</summary>
+    private static string PreviewHash(string project, string response, List<PlannedChange> plan)
+    {
+        static string Hash(string text) => Convert.ToHexString(
+            SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+        var replyHash = Hash(project + "\n" + response);
+        var filesHash = Hash(string.Join("\n", plan.Select(c =>
+            c.RelativePath + ":" + (c.OriginalRawContent is null
+                ? "<absent>"
+                : Hash(c.OriginalRawContent)))));
+        return replyHash + "." + filesHash;
+    }
 
     private static bool TokenEquals(string? provided, string expected) =>
         provided is not null
@@ -375,6 +423,7 @@ public static class Ui
             <button class="secondary" onclick="initProject()">آماده‌سازی پروژه</button>
             <button onclick="scan()">اسکن فایل‌ها</button>
             <p class="muted" id="scanInfo"></p>
+            <div class="muted" id="skippedInfo"></div>
             <label>جستجو در فایل‌ها</label>
             <input type="text" id="filter" oninput="renderFiles()">
             <div id="files"><span class="muted">اول اسکن کن.</span></div>
@@ -382,7 +431,7 @@ public static class Ui
 
           <section class="card">
             <h2><span class="step">۲</span>ساخت بسته برای چت‌بات</h2>
-            <label>کاری که می‌خواهی انجام شود (کلمات لاتین اسم فایل/کلاس کمک می‌کند)</label>
+            <label>کاری که می‌خواهی انجام شود (فارسی هم می‌شود؛ مثلاً «تأیید نظرات کاربران»)</label>
             <input type="text" id="task" placeholder="Add Approved flag to Comment model and admin approve action">
             <div class="row">
               <div><label>بودجهٔ توکن</label><input type="number" id="budget" value="30000"></div>
@@ -390,6 +439,7 @@ public static class Ui
             <button onclick="pack()">ساخت بسته</button>
             <button class="secondary" onclick="copyPack()">کپی بسته</button>
             <p class="muted" id="packInfo"></p>
+            <div class="muted" id="packSkipped"></div>
             <textarea id="packText" placeholder="بستهٔ Context اینجا می‌آید؛ کپی کن و در ChatGPT / Claude / Gemini پیست کن."></textarea>
           </section>
 
@@ -407,12 +457,14 @@ public static class Ui
             <label><input type="checkbox" id="test" checked> تست‌ها را اجرا کن</label>
             <button onclick="applyPatch()">تأیید و اعمال تغییرات</button>
             <button class="secondary" onclick="restore()">برگرداندن آخرین پشتیبان</button>
+            <button class="secondary" id="copyError" style="display:none" onclick="copyErrorPack()">کپی بستهٔ خطا برای چت‌بات</button>
             <pre id="log"></pre>
           </section>
         </main>
         <script>
           let allFiles = [];
           let previewHash = '';
+          let errorPack = '';
           const TOKEN = '__TOKEN__';
           const $ = id => document.getElementById(id);
           async function api(url, data) {
@@ -431,6 +483,9 @@ public static class Ui
               const j = await api('/api/scan', {path:$('path').value});
               allFiles = j.files;
               $('scanInfo').textContent = j.files.length + ' فایل، حدود ' + j.totalTokens.toLocaleString() + ' توکن در کل پروژه. فایل‌های حساس خودکار کنار گذاشته شده‌اند.';
+              $('skippedInfo').innerHTML = (j.skipped && j.skipped.length)
+                ? 'ردشده‌ها:<br>' + j.skipped.map(x => escapeHtml(x.path) + ' — ' + escapeHtml(x.reason)).join('<br>')
+                : '';
               renderFiles();
             }catch(e){ showError(e); }
           }
@@ -448,6 +503,9 @@ public static class Ui
               const j = await api('/api/pack', {path:$('path').value, task:$('task').value, budget:+$('budget').value, files});
               $('packText').value = j.pack;
               $('packInfo').textContent = 'حدود ' + j.tokens.toLocaleString() + ' توکن از بودجهٔ ' + j.budget.toLocaleString() + '. کپی کن و در چت‌بات پیست کن.';
+              $('packSkipped').innerHTML = (j.skipped && j.skipped.length)
+                ? 'کامل نیامده‌اند:<br>' + j.skipped.map(x => escapeHtml(x)).join('<br>')
+                : '';
             }catch(e){ showError(e); }
           }
           async function copyPack(){
@@ -475,7 +533,13 @@ public static class Ui
               const j = await api('/api/apply', {path:$('path').value, response:$('reply').value,
                 confirm:true, previewHash, build:$('build').checked, test:$('test').checked});
               $('log').textContent = j.log;
+              errorPack = j.errorPack || '';
+              $('copyError').style.display = errorPack ? '' : 'none';
             }catch(e){ showError(e); }
+          }
+          async function copyErrorPack(){
+            await navigator.clipboard.writeText(errorPack);
+            $('log').textContent += '\nبستهٔ خطا کپی شد؛ در چت‌بات پیست کن.';
           }
           async function restore(){
             if (!confirm('آخرین پشتیبان برگردانده شود؟')) return;

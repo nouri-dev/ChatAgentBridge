@@ -7,6 +7,11 @@ public sealed record ProjectFile(string RelativePath, string FullPath, long Byte
     public string Extension => Path.GetExtension(RelativePath).ToLowerInvariant();
 }
 
+public sealed record SkippedFile(string RelativePath, string Reason);
+
+public sealed record ScanResult(
+    List<ProjectFile> Files, List<SkippedFile> Skipped, List<string> SecretFiles);
+
 /// <summary>Finds text source files, always excluding build output,
 /// dependencies and anything that looks like a secret.</summary>
 public static class Scanner
@@ -50,7 +55,13 @@ public static class Scanner
 
     public static bool ContainsSecret(string content) => SecretContent.IsMatch(content);
 
-    public static List<ProjectFile> Scan(string root, BridgeConfig config)
+    public static List<ProjectFile> Scan(string root, BridgeConfig config) =>
+        ScanDetailed(root, config).Files;
+
+    /// <summary>Manual walk: prunes build/dependency folders before descending,
+    /// skips links, tolerates unreadable folders and records what was skipped
+    /// (large files, links, unreadable folders) instead of hiding it.</summary>
+    public static ScanResult ScanDetailed(string root, BridgeConfig config)
     {
         var fullRoot = Path.GetFullPath(root);
         if (!Directory.Exists(fullRoot))
@@ -58,26 +69,73 @@ public static class Scanner
 
         var extraIgnore = LoadIgnoreFile(fullRoot).Concat(config.Ignore).ToList();
         var files = new List<ProjectFile>();
+        var skipped = new List<SkippedFile>();
+        var secretFiles = new List<string>();
+        var pending = new Stack<string>();
+        pending.Push(fullRoot);
 
-        foreach (var full in Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories))
+        while (pending.Count > 0)
         {
-            var rel = Util.Relative(fullRoot, full);
-            var parts = rel.Split('/');
-            if (parts.Any(p => SkippedDirs.Contains(p))) continue;
-            if (IsSecretPath(rel)) continue;
-            if (extraIgnore.Any(p => Util.GlobMatch(p, rel) || Util.GlobMatch(p, parts[^1]))) continue;
-
-            var ext = Path.GetExtension(rel);
-            var name = parts[^1];
-            if (!TextExtensions.Contains(ext) && name is not (".gitignore" or ".editorconfig" or "Dockerfile"))
+            var dir = pending.Pop();
+            string[] entries;
+            try
+            {
+                entries = Directory.GetFileSystemEntries(dir);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                skipped.Add(new SkippedFile(
+                    Util.Relative(fullRoot, dir), "پوشه قابل خواندن نیست"));
                 continue;
+            }
 
-            var info = new FileInfo(full);
-            if (info.Length > 512 * 1024) continue; // huge generated/minified files
-            files.Add(new ProjectFile(rel, full, info.Length));
+            foreach (var entry in entries)
+            {
+                var rel = Util.Relative(fullRoot, entry);
+                var name = Path.GetFileName(entry);
+                FileAttributes attrs;
+                try { attrs = File.GetAttributes(entry); }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                {
+                    skipped.Add(new SkippedFile(rel, "قابل خواندن نیست"));
+                    continue;
+                }
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    skipped.Add(new SkippedFile(rel, "لینک (symlink/junction) رد شد"));
+                    continue;
+                }
+                if ((attrs & FileAttributes.Directory) != 0)
+                {
+                    if (SkippedDirs.Contains(name)) continue; // prune: never descend
+                    if (extraIgnore.Any(pat => Util.GlobMatch(pat, rel) || Util.GlobMatch(pat, name)))
+                        continue;
+                    pending.Push(entry);
+                    continue;
+                }
+
+                if (IsSecretPath(rel)) { secretFiles.Add(rel); continue; }
+                if (extraIgnore.Any(pat => Util.GlobMatch(pat, rel) || Util.GlobMatch(pat, name)))
+                    continue;
+                var ext = Path.GetExtension(rel);
+                if (!TextExtensions.Contains(ext)
+                    && name is not (".gitignore" or ".editorconfig" or "Dockerfile"))
+                    continue;
+                var info = new FileInfo(entry);
+                if (info.Length > 512 * 1024)
+                {
+                    skipped.Add(new SkippedFile(rel,
+                        $"بزرگ‌تر از ۵۱۲ کیلوبایت ({info.Length / 1024:N0} KB)"));
+                    continue;
+                }
+                files.Add(new ProjectFile(rel, entry, info.Length));
+            }
         }
 
-        return files.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList();
+        return new ScanResult(
+            files.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            skipped.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            secretFiles.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList());
     }
 
     private static List<string> LoadIgnoreFile(string root)

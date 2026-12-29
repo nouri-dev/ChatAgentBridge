@@ -162,6 +162,71 @@ public static class SelfTest
                 Throws(() => Patcher.Apply(root, rollbackPlan))
                 && File.ReadAllText(Path.Combine(root, "A.txt")) == "old\n");
 
+            // ---- v0.4 checks ------------------------------------------------
+            Directory.CreateDirectory(Path.Combine(root, "Views", "Articles"));
+            Directory.CreateDirectory(Path.Combine(root, "Data"));
+            Directory.CreateDirectory(Path.Combine(root, "bin"));
+            File.WriteAllText(Path.Combine(root, "Views", "Articles", "Index.cshtml"),
+                "@model List<Article>\n<h1>مقاله‌ها</h1>\n");
+            File.WriteAllText(Path.Combine(root, "Controllers", "ArticlesController.cs"),
+                "namespace Demo.Controllers;\npublic class ArticlesController\n{\n    private readonly ICommentService _comments;\n    public Article Latest { get; set; }\n}\n");
+            File.WriteAllText(Path.Combine(root, "Program.cs"),
+                "var builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddScoped<ICommentService, CommentService>();\n");
+            File.WriteAllText(Path.Combine(root, "Data", "AppDbContext.cs"),
+                "namespace Demo.Data;\npublic class AppDbContext\n{\n    public DbSet<Comment> Comments { get; set; }\n    public DbSet<Article> Articles { get; set; }\n}\n");
+            File.WriteAllText(Path.Combine(root, "Models", "Article.cs"),
+                "namespace Demo.Models;\npublic class Article { public int Id { get; set; } }\n");
+            File.WriteAllText(Path.Combine(root, "bin", "Generated.cs"), "class Generated {}\n");
+            File.WriteAllText(Path.Combine(root, "Models", "Big.cs"),
+                "//" + new string('x', 600 * 1024) + "\nclass Big {}\n");
+
+            var faPackPath = Path.Combine(root, "fa-pack.md");
+            Check("Persian-only task auto-selects comment files",
+                Commands.Pack([root, "--task", "تأیید نظرات کاربران را اضافه کن",
+                    "--out", faPackPath]) == 0
+                && File.ReadAllText(faPackPath).Contains("## File: Models/Comment.cs"));
+
+            var hintPackPath = Path.Combine(root, "hint-pack.md");
+            Commands.Pack([root, "--task", "Sort articles by date",
+                "--files", "Controllers/ArticlesController.cs", "--out", hintPackPath]);
+            var hintPack = File.ReadAllText(hintPackPath);
+            Check("Razor view/controller hint is included",
+                hintPack.Contains("Views/Articles/Index.cshtml"));
+            Check("DI registration hint is included",
+                hintPack.Contains("DI registration in Program.cs")
+                && hintPack.Contains("AddScoped<ICommentService"));
+            Check("EF DbSet hint is included",
+                hintPack.Contains("EF in Data/AppDbContext.cs")
+                && hintPack.Contains("DbSet<Article>"));
+
+            var detailed = Scanner.ScanDetailed(root, BridgeConfig.Load(root));
+            Check("skipped large file is reported",
+                detailed.Skipped.Any(x => x.RelativePath == "Models/Big.cs"));
+            Check("pruned bin folder is not scanned",
+                detailed.Files.All(f => !f.RelativePath.StartsWith("bin/"))
+                && detailed.Skipped.All(x => !x.RelativePath.StartsWith("bin/")));
+
+            var guardPreview = UiPost("/api/preview",
+                UiBody(new { path = root, response = previewReply }));
+            var guardHash = System.Text.Json.JsonDocument.Parse(guardPreview.Payload)
+                .RootElement.GetProperty("previewHash").GetString();
+            File.AppendAllText(Path.Combine(root, "Models", "Comment.cs"), "// edited meanwhile\n");
+            var guardApply = UiPost("/api/apply", UiBody(new
+            {
+                path = root, response = previewReply, confirm = true, previewHash = guardHash,
+            }));
+            Check("apply is refused when file changed after preview",
+                guardApply.Status == 400 && guardApply.Payload.Contains("پیش‌نمایش"));
+
+            var errorPack = Commands.BuildErrorPack(
+                "dotnet build", 1, "line1\nerror CS1002: ; expected\n",
+                ["Models/Comment.cs"]);
+            Check("error pack contains command, exit code, files and instruction",
+                errorPack.Contains("dotnet build") && errorPack.Contains("Exit code: 1")
+                && errorPack.Contains("Models/Comment.cs")
+                && errorPack.Contains("<<<SEARCH>>>")
+                && errorPack.Contains("error CS1002"));
+
             Check("token estimate is sane",
                 Util.EstimateTokens(new string('a', 400)) == 100
                 && Util.EstimateTokens("") == 0);

@@ -204,13 +204,19 @@ public static class Util
         return Regex.IsMatch(path, regex, RegexOptions.IgnoreCase);
     }
 
-    public static int RunShell(string command, string workingDirectory)
+    public static int RunShell(string command, string workingDirectory) =>
+        RunShellCapture(command, workingDirectory, out _);
+
+    /// <summary>Run a shell command, echoing output live and capturing it.</summary>
+    public static int RunShellCapture(string command, string workingDirectory, out string output)
     {
         Console.WriteLine($"> {command}");
         var psi = new ProcessStartInfo
         {
             WorkingDirectory = workingDirectory,
             UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
         };
         if (OperatingSystem.IsWindows())
         {
@@ -226,7 +232,14 @@ public static class Util
         }
         using var process = Process.Start(psi)
             ?? throw new BridgeException($"Could not start: {command}");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
         process.WaitForExit();
+        var outText = stdout.GetAwaiter().GetResult();
+        var errText = stderr.GetAwaiter().GetResult();
+        Console.Write(outText);
+        Console.Error.Write(errText);
+        output = outText + errText;
         return process.ExitCode;
     }
 }

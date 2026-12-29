@@ -73,7 +73,8 @@ public static class Commands
         var a = new Args(args);
         var root = Path.GetFullPath(a.ProjectPath);
         var config = BridgeConfig.Load(root);
-        var files = Scanner.Scan(root, config);
+        var scan = Scanner.ScanDetailed(root, config);
+        var files = scan.Files;
 
         var rows = files
             .Select(f => (f.RelativePath, Tokens: Util.EstimateTokens(Scanner.ReadText(f))))
@@ -84,11 +85,26 @@ public static class Commands
         Console.WriteLine($"Top {a.GetInt("top", 20)} heaviest files:");
         foreach (var r in rows.Take(a.GetInt("top", 20)))
             Console.WriteLine($"  {r.Tokens,8:N0}  {r.RelativePath}");
+        if (scan.Skipped.Count > 0)
+        {
+            Console.WriteLine($"Skipped ({scan.Skipped.Count}):");
+            foreach (var skipped in scan.Skipped)
+                Console.WriteLine($"  {skipped.RelativePath} — {skipped.Reason}");
+        }
         return 0;
     }
 
     // ---------------------------------------------------------------- pack
+    public sealed record PackResult(
+        string OutPath, int Tokens, int Budget, List<string> Skipped);
+
     public static int Pack(string[] args)
+    {
+        PackCore(args);
+        return 0;
+    }
+
+    public static PackResult PackCore(string[] args)
     {
         var a = new Args(args);
         var root = Path.GetFullPath(a.ProjectPath);
@@ -98,9 +114,10 @@ public static class Commands
         var mapBudget = a.GetInt("map-tokens", config.MapTokens);
         var outPath = a.Get("out") ?? Path.Combine(root, "context-pack.md");
 
-        var files = Scanner.Scan(root, config);
+        var scan = Scanner.ScanDetailed(root, config);
+        var files = scan.Files;
         var contents = new Dictionary<string, string>();
-        var skippedSecrets = new List<string>();
+        var skippedSecrets = new List<string>(scan.SecretFiles);
         foreach (var f in files)
         {
             var text = Scanner.ReadText(f);
@@ -139,12 +156,63 @@ public static class Commands
                 typeToFile.TryAdd(t, f.RelativePath);
 
         var hints = new SortedSet<string>();
+        var usedTypes = new SortedSet<string>();
         foreach (var f in selected)
             foreach (var word in Regex.Matches(contents[f.RelativePath], @"\b[A-Z]\w{2,}\b")
                          .Select(m => m.Value).Distinct())
+            {
+                usedTypes.Add(word);
                 if (typeToFile.TryGetValue(word, out var where)
                     && selected.All(s => s.RelativePath != where))
                     hints.Add($"{word}  ->  {where}");
+            }
+        foreach (var t in selected.SelectMany(f => Scanner.DeclaredTypes(contents[f.RelativePath])))
+            usedTypes.Add(t);
+
+        // Razor view <-> controller pairing by name.
+        var relationHints = new SortedSet<string>();
+        foreach (var f in selected)
+        {
+            var parts = f.RelativePath.Split('/');
+            var viewsAt = Array.IndexOf(parts, "Views");
+            if (viewsAt >= 0 && viewsAt + 1 < parts.Length && f.Extension == ".cshtml")
+            {
+                var controller = parts[viewsAt + 1] + "Controller.cs";
+                var match = files.FirstOrDefault(x =>
+                    string.Equals(Path.GetFileName(x.RelativePath), controller,
+                        StringComparison.OrdinalIgnoreCase));
+                if (match is not null && selected.All(x => x.RelativePath != match.RelativePath))
+                    relationHints.Add($"View {f.RelativePath}  ->  controller {match.RelativePath}");
+            }
+            if (f.RelativePath.EndsWith("Controller.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                var area = Path.GetFileNameWithoutExtension(f.RelativePath)[..^"Controller".Length];
+                foreach (var view in files.Where(x => x.Extension == ".cshtml"
+                             && (x.RelativePath.Contains($"/Views/{area}/", StringComparison.OrdinalIgnoreCase)
+                                 || x.RelativePath.StartsWith($"Views/{area}/", StringComparison.OrdinalIgnoreCase))))
+                    if (selected.All(x => x.RelativePath != view.RelativePath))
+                        relationHints.Add($"Controller {f.RelativePath}  ->  view {view.RelativePath}");
+            }
+        }
+
+        // DI registrations and EF declarations mentioning the selected types.
+        foreach (var f in files.Where(f => f.Extension == ".cs"))
+        {
+            var name = Path.GetFileName(f.RelativePath);
+            foreach (var rawLine in contents[f.RelativePath].Split('\n'))
+            {
+                var line = rawLine.Trim();
+                if (line.Length == 0 || line.Length > 220) continue;
+                var mentions = usedTypes.Any(t =>
+                    Regex.IsMatch(line, $@"\b{Regex.Escape(t)}\b"));
+                if (!mentions) continue;
+                if ((name is "Program.cs" or "Startup.cs")
+                    && Regex.IsMatch(line, @"\bAdd(Scoped|Transient|Singleton)\b"))
+                    relationHints.Add($"DI registration in {f.RelativePath}: {line}");
+                else if (Regex.IsMatch(line, @"\bDbSet<|IEntityTypeConfiguration<|OnModelCreating\b"))
+                    relationHints.Add($"EF in {f.RelativePath}: {line}");
+            }
+        }
 
         // --- build the pack ----------------------------------------------
         var sb = new StringBuilder();
@@ -179,10 +247,11 @@ public static class Commands
             sb.AppendLine();
         }
 
-        if (hints.Count > 0)
+        if (hints.Count > 0 || relationHints.Count > 0)
         {
             sb.AppendLine("## Dependency hints (types used by the files below)");
-            foreach (var h in hints.Take(80)) sb.AppendLine($"- {h}");
+            foreach (var h in relationHints.Take(40)) sb.AppendLine($"- {h}");
+            foreach (var h in hints.Take(40)) sb.AppendLine($"- {h}");
             sb.AppendLine();
         }
 
@@ -211,6 +280,17 @@ public static class Commands
             sb.AppendLine();
         }
 
+        var skippedReport = new List<string>();
+        skippedReport.AddRange(dropped.Select(d => $"{d} — به‌خاطر بودجهٔ توکن فقط امضایش آمد"));
+        skippedReport.AddRange(skippedSecrets.Select(d => $"{d} — حساس تشخیص داده شد و وارد بسته نشد"));
+        skippedReport.AddRange(scan.Skipped.Select(d => $"{d.RelativePath} — {d.Reason}"));
+        if (skippedReport.Count > 0)
+        {
+            sb.AppendLine("## Files not included in full");
+            foreach (var line in skippedReport.Take(60)) sb.AppendLine($"- {line}");
+            sb.AppendLine();
+        }
+
         sb.AppendLine("## Task (repeated)");
         sb.AppendLine(task);
 
@@ -221,27 +301,62 @@ public static class Commands
         Console.WriteLine($"Pack written: {outPath}");
         Console.WriteLine($"Estimated tokens: {tokens:N0} / budget {budget:N0}");
         Console.WriteLine($"Full files: {fullFiles.Count}, signature-only: {dropped.Count}, repo map files scanned: {files.Count}");
-        if (skippedSecrets.Count > 0)
-            Console.WriteLine($"Excluded as secret-looking (never packed): {string.Join(", ", skippedSecrets)}");
+        if (skippedReport.Count > 0)
+        {
+            Console.WriteLine($"Skipped / not included in full ({skippedReport.Count}):");
+            foreach (var line in skippedReport.Take(60)) Console.WriteLine($"  {line}");
+        }
         if (tokens > budget)
             Console.WriteLine("WARNING: still over budget. Narrow --files or raise --budget deliberately.");
         Console.WriteLine("Paste the pack into your web chatbot, save its reply, then: chatbridge apply . --response reply.md");
-        return 0;
+        return new PackResult(outPath, tokens, budget, skippedReport);
     }
 
-    /// <summary>Pick files whose name/content match the task's Latin keywords.
-    /// Deliberately simple and explainable; --files always wins.</summary>
+    // Persian concept -> English identifier usually used in code.
+    private static readonly Dictionary<string, string> PersianSynonyms = new()
+    {
+        ["نظرات"] = "comment", ["نظر"] = "comment", ["مقاله"] = "article",
+        ["کاربر"] = "user", ["مدیر"] = "admin", ["ورود"] = "login",
+        ["ثبت نام"] = "register", ["محصول"] = "product", ["سفارش"] = "order",
+        ["پرداخت"] = "payment", ["سبد"] = "cart", ["دسته"] = "category",
+        ["برچسب"] = "tag", ["جستجو"] = "search", ["صفحه"] = "page",
+        ["منو"] = "menu", ["تماس"] = "contact", ["پیام"] = "message",
+        ["سوال"] = "question", ["پاسخ"] = "answer", ["پروژه"] = "project",
+        ["رزومه"] = "resume", ["گالری"] = "gallery", ["عکس"] = "image",
+        ["فایل"] = "file", ["تنظیمات"] = "settings", ["امنیت"] = "security",
+        ["رمز"] = "password", ["ایمیل"] = "email", ["اعلان"] = "notification",
+        ["گزارش"] = "report", ["داشبورد"] = "dashboard", ["خانه"] = "home",
+        ["وبلاگ"] = "blog", ["خبر"] = "news", ["دوره"] = "course",
+        ["درس"] = "lesson", ["آزمون"] = "quiz", ["بازی"] = "game",
+    };
+
+    private static string NormalizePersian(string text) =>
+        text.Replace('ي', 'ی').Replace('ك', 'ک')
+            .Replace("\u200c", " ").Replace("\u0640", "");
+
+    /// <summary>Pick files whose name/content match the task keywords: Latin
+    /// identifiers, Persian concepts mapped to English identifiers, and
+    /// Persian words appearing in file content. --files always wins.</summary>
     private static List<ProjectFile> AutoSelect(
         List<ProjectFile> files, Dictionary<string, string> contents, string task)
     {
+        var normalizedTask = NormalizePersian(task);
         var keywords = Regex.Matches(task, @"[A-Za-z][A-Za-z0-9_]{2,}")
             .Select(m => m.Value.ToLowerInvariant())
             .Where(w => w is not ("the" or "and" or "for" or "with" or "add" or "fix" or "make" or "please"))
+            .ToHashSet();
+        foreach (var (fa, en) in PersianSynonyms)
+            if (normalizedTask.Contains(fa)) keywords.Add(en);
+
+        var persianWords = Regex.Matches(normalizedTask, @"[\u0600-\u06FF]{2,}")
+            .Select(m => m.Value)
+            .Where(w => w is not ("را" or "در" or "به" or "از" or "که" or "این" or "برای"
+                or "با" or "شود" or "کن" or "اضافه" or "می" or "های" or "ها" or "یک"))
             .Distinct().ToList();
 
-        if (keywords.Count == 0)
+        if (keywords.Count == 0 && persianWords.Count == 0)
             throw new BridgeException(
-                "No Latin keywords in --task to auto-select files. Use --files a.cs,b.cshtml explicitly.");
+                "No keywords in --task to auto-select files. Use --files a.cs,b.cshtml explicitly.");
 
         var scored = files
             .Select(f =>
@@ -250,6 +365,8 @@ public static class Commands
                 var body = contents[f.RelativePath].ToLowerInvariant();
                 var score = keywords.Sum(k =>
                     (name.Contains(k) ? 10 : 0) + Math.Min(5, CountOccurrences(body, k)));
+                var faBody = NormalizePersian(contents[f.RelativePath]);
+                score += persianWords.Sum(w => Math.Min(5, CountOccurrences(faBody, w)));
                 return (File: f, Score: score);
             })
             .Where(x => x.Score > 0)
@@ -352,19 +469,67 @@ public static class Commands
         if (a.Has("no-build")) build = null;
         if (a.Has("no-test")) test = null;
 
-        if (build is not null && Util.RunShell(build, root) != 0)
+        if (build is not null)
         {
-            Console.Error.WriteLine("BUILD FAILED. Send the error output back to the chatbot, or restore the backup.");
-            return 2;
+            var exit = Util.RunShellCapture(build, root, out var buildLog);
+            if (exit != 0)
+            {
+                var errorPack = WriteErrorPack(root, build, exit, buildLog, plan);
+                Console.Error.WriteLine($"BUILD FAILED. Error pack written: {errorPack}");
+                Console.Error.WriteLine("Paste it into the chatbot for a fixing patch, or restore the backup.");
+                return 2;
+            }
         }
-        if (test is not null && Util.RunShell(test, root) != 0)
+        if (test is not null)
         {
-            Console.Error.WriteLine("TESTS FAILED. Send the failing output back to the chatbot, or restore the backup.");
-            return 3;
+            var exit = Util.RunShellCapture(test, root, out var testLog);
+            if (exit != 0)
+            {
+                var errorPack = WriteErrorPack(root, test, exit, testLog, plan);
+                Console.Error.WriteLine($"TESTS FAILED. Error pack written: {errorPack}");
+                Console.Error.WriteLine("Paste it into the chatbot for a fixing patch, or restore the backup.");
+                return 3;
+            }
         }
         if (build is not null || test is not null)
             Console.WriteLine("Build/test passed.");
         return 0;
+    }
+
+    /// <summary>Ready-to-paste failure report for the chatbot.</summary>
+    public static string BuildErrorPack(
+        string command, int exitCode, string log, IEnumerable<string> changedFiles)
+    {
+        var lines = Util.NormalizeNewlines(log).Split('\n');
+        var tail = string.Join("\n", lines.TakeLast(200));
+        return $"""
+            # Build/test failed after applying your patch
+
+            Command: {command}
+            Exit code: {exitCode}
+            Changed files: {string.Join(", ", changedFiles)}
+
+            Fix the error below with the smallest possible change.
+            Reply with ONLY patch blocks in the same <<<FILE ...>>> /
+            <<<SEARCH>>> / <<<REPLACE>>> / <<<END>>> format as before.
+            Do not invent files or APIs; if you need a file you cannot see, name it and stop.
+
+            ## Error output (last {Math.Min(200, lines.Length)} lines)
+            ```
+            {tail}
+            ```
+            """;
+    }
+
+    private static string WriteErrorPack(
+        string root, string command, int exitCode, string log, List<PlannedChange> plan)
+    {
+        var dir = Path.Combine(root, ".chatbridge");
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "error-pack.md");
+        File.WriteAllText(path, BuildErrorPack(
+            command, exitCode, log, plan.Select(p => p.RelativePath)));
+        return path;
     }
 
     // ------------------------------------------------------------- restore
