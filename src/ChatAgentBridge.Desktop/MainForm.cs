@@ -220,22 +220,69 @@ public sealed class MainForm : Form
 
     private async Task OpenInVisualStudio()
     {
-        var project = await CurrentProject();
-        if (project is null || !Directory.Exists(project)) return;
-        var solution = Directory.EnumerateFiles(project, "*.sln").FirstOrDefault()
-            ?? Directory.EnumerateFiles(project, "*.csproj").FirstOrDefault()
-            ?? Directory.EnumerateFiles(project, "*.sln", SearchOption.AllDirectories).FirstOrDefault();
-        var devenv = FindDevenv();
-        if (devenv is not null)
-            Process.Start(new ProcessStartInfo(devenv,
-                solution is null ? $"\"{project}\"" : $"\"{solution}\"")
-                { UseShellExecute = true });
-        else if (solution is not null)
-            Process.Start(new ProcessStartInfo(solution) { UseShellExecute = true });
-        else
+        try
+        {
+            var project = await CurrentProject();
+            if (project is null || !Directory.Exists(project)) return;
+            var solution = FindSolution(project);
+            var devenv = FindDevenv();
+            if (devenv is not null)
+                Process.Start(new ProcessStartInfo(devenv,
+                    solution is null ? $"\"{project}\"" : $"\"{solution}\"")
+                    { UseShellExecute = true });
+            else if (solution is not null)
+                Process.Start(new ProcessStartInfo(solution) { UseShellExecute = true });
+            else
+                MessageBox.Show(this,
+                    "Visual Studio پیدا نشد و فایل Solution هم در پروژه نیست.",
+                    "ChatAgentBridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
             MessageBox.Show(this,
-                "Visual Studio پیدا نشد و فایل Solution هم در پروژه نیست.",
-                "ChatAgentBridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                "بازکردن Visual Studio ناموفق بود: " + ex.Message,
+                "ChatAgentBridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>Bounded, failure-tolerant solution search: depth 3,
+    /// inaccessible folders and junctions (e.g. Documents\My Music)
+    /// are skipped instead of crashing the app.</summary>
+    private static string? FindSolution(string project)
+    {
+        foreach (var pattern in new[] { "*.sln", "*.csproj" })
+        {
+            var queue = new Queue<(string Dir, int Depth)>();
+            queue.Enqueue((project, 0));
+            while (queue.Count > 0)
+            {
+                var (dir, depth) = queue.Dequeue();
+                try
+                {
+                    var hit = Directory.EnumerateFiles(dir, pattern).FirstOrDefault();
+                    if (hit is not null) return hit;
+                }
+                catch { continue; }
+                if (depth >= 3) continue;
+                try
+                {
+                    foreach (var sub in Directory.EnumerateDirectories(dir))
+                    {
+                        var name = Path.GetFileName(sub);
+                        if (name is "bin" or "obj" or "node_modules" or ".git") continue;
+                        try
+                        {
+                            if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0)
+                                continue;
+                        }
+                        catch { continue; }
+                        queue.Enqueue((sub, depth + 1));
+                    }
+                }
+                catch { /* unreadable folder: skip it */ }
+            }
+        }
+        return null;
     }
 
     private static string? _devenvCache;
