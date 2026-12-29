@@ -1,5 +1,12 @@
 # ChatAgentBridge
 
+**Use cheap web chatbots (ChatGPT / Claude / Gemini / DeepSeek) like a coding agent — no API key, no extra subscription.**
+
+ChatAgentBridge is a local, human-in-the-loop bridge for multi-file projects: it builds a focused, token-budgeted context pack from your codebase (secret files are always excluded), you paste it into any web chatbot, paste the reply back, review an exact diff, and only then apply — with backups, build/test, a structured error loop, per-project memory, and a Persian desktop UI (WinForms + WebView2) plus CLI. The core has zero package dependencies (.NET 10).
+
+> مستندات کامل فارسی در ادامهٔ همین فایل است.
+
+
 ابزار محلی برای کار کردن با چت‌بات‌های وب (ChatGPT / Claude / Gemini) مثل یک Agent،
 بدون API Key و بدون هزینهٔ اضافه: فقط همان اشتراک ارزان چت‌بات.
 
@@ -28,7 +35,7 @@
 
 ```powershell
 cd ChatAgentBridge
-dotnet run --project src/ChatAgentBridge -- ui "D:\my website\AmirPortfolio"
+dotnet run --project src/ChatAgentBridge -- ui "C:\Projects\MyApp"
 ```
 
 مرورگر روی `http://127.0.0.1:5317` با یک توکن تصادفی مخصوص همان اجرا باز
@@ -64,7 +71,7 @@ dotnet run --project src/ChatAgentBridge -- ui "D:\my website\AmirPortfolio"
 بدون Build هم می‌توانی مستقیم اجراش کنی:
 
 ```powershell
-dotnet run --project src/ChatAgentBridge.Desktop -- "D:\my website\AmirPortfolio"
+dotnet run --project src/ChatAgentBridge.Desktop -- "C:\Projects\MyApp"
 ```
 
 نسخهٔ قدیمی خط فرمان و exe تکی هنوز هست: `.\publish-win.ps1 -Cli`
@@ -75,7 +82,7 @@ dotnet run --project src/ChatAgentBridge.Desktop -- "D:\my website\AmirPortfolio
 
 ```powershell
 cd ChatAgentBridge
-dotnet run --project src/ChatAgentBridge -- init "D:\my website\AmirPortfolio"
+dotnet run --project src/ChatAgentBridge -- init "C:\Projects\MyApp"
 ```
 
 بعد فایل `.chatbridge/PROJECT_CONTEXT.md` داخل پروژه‌ات را یک بار پر کن
@@ -90,7 +97,7 @@ dotnet run --project src/ChatAgentBridge -- init "D:\my website\AmirPortfolio"
 ### ۱) ساخت بستهٔ Context برای یک کار
 
 ```powershell
-dotnet run --project src/ChatAgentBridge -- pack "D:\my website\AmirPortfolio" `
+dotnet run --project src/ChatAgentBridge -- pack "C:\Projects\MyApp" `
   --task "Add comment moderation: Approved flag on Comment and admin approve action" `
   --files "Models/Comment.cs,Controllers/CommentsController.cs" `
   --budget 30000
@@ -113,7 +120,7 @@ dotnet run --project src/ChatAgentBridge -- pack "D:\my website\AmirPortfolio" `
 محتوای `context-pack.md` را در چت‌بات پیست کن. پاسخش را در `reply.md` ذخیره کن، بعد:
 
 ```powershell
-dotnet run --project src/ChatAgentBridge -- apply "D:\my website\AmirPortfolio" --response reply.md
+dotnet run --project src/ChatAgentBridge -- apply "C:\Projects\MyApp" --response reply.md
 ```
 
 اول Diff را می‌بینی، تأیید می‌کنی، بعد اعمال می‌شود، پشتیبان گرفته می‌شود و
@@ -122,26 +129,26 @@ Build/Test تعریف‌شده در `.chatbridge/config.json` اجرا می‌ش
 یا با دستور زیر برگرد:
 
 ```powershell
-dotnet run --project src/ChatAgentBridge -- restore "D:\my website\AmirPortfolio"
+dotnet run --project src/ChatAgentBridge -- restore "C:\Projects\MyApp"
 ```
 
 ### دستورهای دیگر
 
 ```powershell
 # کدام فایل‌ها سنگین‌اند و کل پروژه چند توکن است؟
-dotnet run --project src/ChatAgentBridge -- scan "D:\my website\AmirPortfolio"
+dotnet run --project src/ChatAgentBridge -- scan "C:\Projects\MyApp"
 
 # فقط پیش‌نمایش، بدون تغییر
 dotnet run --project src/ChatAgentBridge -- apply . --response reply.md --dry-run
 
 # بستهٔ ادامهٔ کار برای یک چت‌بات تازه (بدون تاریخچهٔ چت قبلی)
-dotnet run --project src/ChatAgentBridge -- continue "D:\my website\AmirPortfolio"
+dotnet run --project src/ChatAgentBridge -- continue "C:\Projects\MyApp"
 
 # حالت رفع باگ با متن خطا، و تقسیم بسته به پیام‌های شماره‌دار
 dotnet run --project src/ChatAgentBridge -- pack . --task "Fix login" --mode bugfix --error "NullReferenceException ..." --split 12000
 
 # فایل‌های تغییرکرده نسبت به آخرین Commit (فقط خواندنی)
-dotnet run --project src/ChatAgentBridge -- git-status "D:\my website\AmirPortfolio"
+dotnet run --project src/ChatAgentBridge -- git-status "C:\Projects\MyApp"
 
 # تست خود ابزار
 dotnet run --project src/ChatAgentBridge -- selftest
@@ -173,8 +180,8 @@ tsc، Python) و با تلاش قبلی مقایسه می‌شوند: تازه،
 
 ```powershell
 dotnet run --project src/ChatAgentBridge -- pack . --task "..." --profile claude --format fullfile
-dotnet run --project src/ChatAgentBridge -- checkpoint "D:\my website\AmirPortfolio"
-dotnet run --project src/ChatAgentBridge -- map "D:\my website\AmirPortfolio"
+dotnet run --project src/ChatAgentBridge -- checkpoint "C:\Projects\MyApp"
+dotnet run --project src/ChatAgentBridge -- map "C:\Projects\MyApp"
 ```
 
 ### v0.9: اصلاحات تحلیل خارجی

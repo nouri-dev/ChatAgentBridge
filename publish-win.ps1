@@ -19,7 +19,7 @@ if ($Cli) {
     dotnet publish src/ChatAgentBridge -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o .\dist
     Write-Host ""
     Write-Host "Done: .\dist\chatbridge.exe"
-    Write-Host "Run it with:  .\dist\chatbridge.exe ui `"D:\my website\AmirPortfolio`""
+    Write-Host "Run it with:  .\dist\chatbridge.exe ui `"C:\Projects\MyApp`""
     exit 0
 }
 

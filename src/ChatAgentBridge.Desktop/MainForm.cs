@@ -73,13 +73,8 @@ public sealed class MainForm : Form
         Load += async (_, _) => await InitAsync(project);
     }
 
-    private static string DefaultProject()
-    {
-        const string amir = @"D:\my website\AmirPortfolio";
-        return Directory.Exists(amir)
-            ? amir
-            : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-    }
+    private static string DefaultProject() =>
+        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
 
     private async Task InitAsync(string project)
     {
