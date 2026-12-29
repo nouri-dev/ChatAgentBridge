@@ -693,6 +693,7 @@ public static class Ui
         <body>
         <main>
           <h1>Chat<span>Agent</span>Bridge</h1>
+          <button class="secondary" id="langToggle" onclick="toggleLang()">English</button>
           <p class="muted">با چت‌بات ارزان مثل ایجنت کار کن: بستهٔ Context بساز، در چت‌بات پیست کن، پاسخ را برگردان، Diff را ببین و با تأیید خودت اعمال کن. هیچ چیزی خودکار ارسال نمی‌شود.</p>
           <p class="muted" id="status"></p>
           <div class="card" id="desktopBanner" style="display:none;border-color:var(--lime)">
@@ -857,6 +858,56 @@ public static class Ui
           let continueMessage = '';
           const TOKEN = '__TOKEN__';
           const $ = id => document.getElementById(id);
+          const I18N = {
+            'پروژه و اسکن':'Project & Scan','ساخت بسته':'Build Pack','بررسی تغییرات':'Review Changes',
+            'وظیفه‌ها':'Tasks','حافظه و ادامه':'Memory & Continue','تغییرات Git':'Git Changes',
+            'مسیر پوشهٔ پروژه':'Project folder path','انتخاب پوشه':'Choose folder','اسکن فایل‌ها':'Scan files',
+            'آماده‌سازی پروژه':'Initialize project','پروژه‌های اخیر':'Recent projects',
+            'جستجو در فایل‌ها (اسم یا متن داخل فایل)':'Search files (name or content)',
+            'قالب‌های آمادهٔ بخش‌های پروژه':'Project area presets','فایل‌های وابستهٔ پیشنهادی':'Suggested dependent files',
+            'افزودن همهٔ پیشنهادها':'Add all suggestions','افزودن':'Add',
+            'ساخت بسته برای چت‌بات':'Build a pack for the chatbot','حالت بسته':'Pack mode',
+            'توسعه قابلیت':'Feature','رفع باگ':'Bugfix','بررسی کد':'Review','بازسازی':'Refactor','آموزش':'Learn',
+            'قالب پاسخ':'Reply format','عمومی':'Generic','فایل کامل':'Full file','فقط توضیح':'Explain only',
+            'بودجهٔ توکن':'Token budget','متن خطا (برای حالت رفع باگ)':'Error text (bugfix mode)',
+            'شروع کار با چت‌بات':'Start with chatbot','بستهٔ کامل با Repomix (اختیاری)':'Full pack with Repomix (optional)',
+            'تقسیم به پیام‌ها':'Split into messages','اندازهٔ هر پیام (کاراکتر)':'Message size (characters)',
+            'پاسخ چت‌بات':'Chatbot reply','پاسخ کامل چت‌بات را اینجا پیست کن':'Paste the full chatbot reply here',
+            'تبدیل خودکار پاسخ متنی به Patch':'Convert prose reply to patch','دوخت جای خالی‌های پاسخ':'Stitch reply holes',
+            'با وجود هشدار اعمال کن':'Apply despite warnings','بعد از اعمال Build بگیر':'Build after apply',
+            'تست‌ها را اجرا کن':'Run tests','تأیید و اعمال تغییرات':'Approve & apply changes',
+            'برگرداندن آخرین پشتیبان':'Restore latest backup',
+            'حافظهٔ پروژه و ادامهٔ کار با چت‌بات دیگر':'Project memory & continuing with another chatbot',
+            'ثبت تصمیم':'Save decision','ساخت بستهٔ ادامهٔ کار':'Build continue pack',
+            'نقشهٔ کدبیس':'Codebase map','نمایش خطاها و اشتباه‌های اخیر':'Show recent errors & mistakes',
+            'فیلتر وضعیت':'Status filter','همه':'All','موفق':'Succeeded','ناموفق':'Failed',
+            'در انتظار پاسخ/اعمال':'Waiting','مشاهده پرونده':'View dossier',
+            'اسکن هنگام انتخاب پروژه خودکار انجام می‌شود؛ این دکمه برای اسکن دستی دوباره است.':'Scanning runs automatically when you pick a project; this button rescans manually.',
+            'با چت‌بات ارزان مثل ایجنت کار کن: بستهٔ Context بساز، در چت‌بات پیست کن، پاسخ را برگردان، Diff را ببین و با تأیید خودت اعمال کن. هیچ چیزی خودکار ارسال نمی‌شود.':'Work with a cheap chatbot like an agent: build a context pack, paste it, bring the reply back, review the diff and apply with your approval. Nothing is sent automatically.'
+          };
+          let lang = localStorage.getItem('cab-lang') || 'fa';
+          function applyLang(){
+            document.documentElement.lang = lang;
+            document.documentElement.dir = lang === 'fa' ? 'rtl' : 'ltr';
+            $('langToggle').textContent = lang === 'fa' ? 'English' : 'فارسی';
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            const nodes = [];
+            while (walker.nextNode()) nodes.push(walker.currentNode);
+            for (const n of nodes) {
+              const key = (n.__fa ??= n.textContent.trim());
+              if (I18N[key]) n.textContent = lang === 'en' ? I18N[key] : key;
+            }
+            document.querySelectorAll('[placeholder]').forEach(el => {
+              const key = (el.__faPh ??= el.placeholder);
+              if (I18N[key]) el.placeholder = lang === 'en' ? I18N[key] : key;
+            });
+          }
+          function toggleLang(){
+            lang = lang === 'fa' ? 'en' : 'fa';
+            localStorage.setItem('cab-lang', lang);
+            applyLang();
+          }
+
           async function api(url, data) {
             const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json','X-ChatBridge-Token':TOKEN}, body: JSON.stringify(data)});
             const j = await r.json();
@@ -1207,6 +1258,7 @@ public static class Ui
             showTab('review');
             $('status').textContent = 'پاسخ چت‌بات وارد شد؛ «پیش‌نمایش تغییرات» را بزن و Diff را ببین.';
           };
+          applyLang();
           window.chatbridgeClipboardFound = function(){
             $('desktopBanner').style.display = '';
           };
