@@ -390,6 +390,7 @@ public static class Commands
         }
 
         Console.WriteLine("Paste the pack into your web chatbot, save its reply, then: chatbridge apply . --response reply.md");
+        BridgeEvents.SessionStarted(root);
         RecentProjects.Register(root);
         return new PackResult(outPath, tokens, budget, skippedReport, mode.Id, dossierId,
             profile.Id, profile.Name, profile.Url, format.Id);
@@ -587,6 +588,7 @@ public static class Commands
         }
 
         var backup = Patcher.Apply(root, plan);
+        BridgeEvents.PatchApplied(root);
         Console.WriteLine($"Applied {plan.Count} change(s). Backup: {backup}");
         Console.WriteLine("Undo with: chatbridge restore .");
         RecentProjects.Register(root);
@@ -626,6 +628,7 @@ public static class Commands
         if (build is not null)
         {
             var exit = Util.RunShellCapture(build, root, out var buildLog, config.TimeoutSeconds);
+            BridgeEvents.BuildResult(root, exit == 0);
             if (exit != 0)
             {
                 LogHistory($"ناموفق — Build شکست خورد (exit {exit})");
@@ -641,6 +644,7 @@ public static class Commands
         if (test is not null)
         {
             var exit = Util.RunShellCapture(test, root, out var testLog, config.TimeoutSeconds);
+            BridgeEvents.TestResult(root, exit == 0);
             if (exit != 0)
             {
                 LogHistory($"ناموفق — تست‌ها شکست خوردند (exit {exit})");

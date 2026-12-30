@@ -70,6 +70,29 @@ public static class SelfTest
                 && File.ReadAllText(Path.Combine(root, "Models", "Comment.cs")).Contains("Approved")
                 && File.Exists(Path.Combine(root, "Models", "CommentViewModel.cs")));
 
+            // LifePet companion events: session + patch, no secrets inside.
+            var eventsPath = BridgeEvents.EventsPath(root);
+            var eventsText = File.Exists(eventsPath)
+                ? File.ReadAllText(eventsPath) : "";
+            Check("events: session-start written on pack",
+                eventsText.Contains("\"type\":\"session-start\""));
+            Check("events: patch written on apply",
+                eventsText.Contains("\"type\":\"patch\"")
+                && eventsText.Contains("\"status\":\"applied\""));
+            Check("events: no secrets or task text",
+                !eventsText.Contains("hunter2secret")
+                && !eventsText.Contains("Approved flag"));
+            BridgeEvents.BuildResult(root, success: true);
+            BridgeEvents.TestResult(root, success: false);
+            var eventLines = File.ReadAllLines(eventsPath)
+                .Where(l => l.Trim().Length > 0).ToList();
+            Check("events: build/test results appended as json lines",
+                eventLines.Any(l => l.Contains("\"type\":\"build\"")
+                    && l.Contains("\"status\":\"success\""))
+                && eventLines.Any(l => l.Contains("\"type\":\"test\"")
+                    && l.Contains("\"status\":\"failed\""))
+                && eventLines.All(l => l.TrimStart().StartsWith("{")));
+
             Check("restore undoes patch and creation",
                 Commands.Restore([root]) == 0
                 && !File.ReadAllText(Path.Combine(root, "Models", "Comment.cs")).Contains("Approved")
