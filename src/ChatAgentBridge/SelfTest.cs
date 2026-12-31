@@ -153,23 +153,30 @@ public static class SelfTest
             Check("ui pack refuses empty task with a clear message",
                 uiPackEmptyTask.Status == 400
                 && uiPackEmptyTask.Payload.Contains("متن کار خالی است"));
-            // One ticked file with a secret-looking value (or deleted after
-            // ticking) must not kill the whole pack: it is skipped and
-            // reported, the rest still builds.
+            // One ticked file with a secret-looking value must not kill the
+            // whole pack or be refused: it is included with the secret
+            // masked, a deleted-after-ticking file is skipped and reported.
             File.WriteAllText(Path.Combine(root, "Controllers", "SecretController.cs"),
                 "class SecretController { string Cs = \"Server=x;User Id=sa;Password=hunter2secret\"; }\n");
             var mixedPack = Commands.PackCore([root, "--task", "explain the comment model",
                 "--files", "Models/Comment.cs,Controllers/SecretController.cs,Controllers/Gone.cs",
                 "--out", Path.Combine(root, ".chatbridge", "mixed-pack.md")]);
-            Check("pack skips secret/missing selected files instead of failing",
-                mixedPack.Skipped.Any(s => s.Contains("SecretController.cs"))
+            var mixedText = File.ReadAllText(
+                Path.Combine(root, ".chatbridge", "mixed-pack.md"));
+            Check("pack includes ticked secret file redacted, skips missing",
+                mixedPack.Skipped.Any(s => s.Contains("SecretController.cs")
+                    && s.Contains("[REDACTED]"))
                 && mixedPack.Skipped.Any(s => s.Contains("Gone.cs"))
-                && File.ReadAllText(Path.Combine(root, ".chatbridge", "mixed-pack.md"))
-                    .Contains("class Comment"));
-            Check("pack with only excluded files explains in Persian",
-                Throws(() => Commands.PackCore([root, "--task", "explain",
-                    "--files", "Controllers/SecretController.cs",
-                    "--out", Path.Combine(root, ".chatbridge", "only-secret.md")])));
+                && mixedText.Contains("class Comment")
+                && mixedText.Contains("class SecretController")
+                && !mixedText.Contains("hunter2secret"));
+            var onlySecret = Commands.PackCore([root, "--task", "explain",
+                "--files", "Controllers/SecretController.cs",
+                "--out", Path.Combine(root, ".chatbridge", "only-secret.md")]);
+            Check("pack of only a secret-bearing file builds redacted",
+                onlySecret.Skipped.Any(s => s.Contains("[REDACTED]"))
+                && !File.ReadAllText(Path.Combine(root, ".chatbridge", "only-secret.md"))
+                    .Contains("hunter2secret"));
             var uiSearch = UiPost("/api/search",
                 UiBody(new { path = root, q = "class Comment" }));
             Check("content search finds file by inner text",

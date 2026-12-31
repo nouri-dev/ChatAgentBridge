@@ -140,17 +140,31 @@ public static class Commands
         var files = scan.Files;
         var contents = new Dictionary<string, string>();
         var skippedSecrets = new List<string>(scan.SecretFiles);
+        // Files whose *content* looks secret-bearing are kept aside: never
+        // auto-selected or mapped, but if the user explicitly ticks one it
+        // is included with the secret values masked ([REDACTED]) instead
+        // of being refused — the user may not be able to remove a
+        // connection string from their code, and the chatbot only needs
+        // the structure, never the real password.
+        var secretContents = new Dictionary<string, ProjectFile>();
         foreach (var f in files)
         {
             var text = Scanner.ReadText(f);
-            if (Scanner.ContainsSecret(text)) { skippedSecrets.Add(f.RelativePath); continue; }
+            if (Scanner.ContainsSecret(text))
+            {
+                skippedSecrets.Add(f.RelativePath);
+                secretContents[f.RelativePath] = f;
+                contents[f.RelativePath] = Scanner.RedactSecrets(text);
+                continue;
+            }
             contents[f.RelativePath] = text;
         }
-        files = files.Where(f => contents.ContainsKey(f.RelativePath)).ToList();
+        files = files.Where(f => !secretContents.ContainsKey(f.RelativePath)).ToList();
 
         // --- choose full-content files -----------------------------------
         var selected = new List<ProjectFile>();
         var missingSelected = new List<string>();
+        var redactedSelected = new List<string>();
         if (a.Get("files") is { } fileList)
         {
             foreach (var name in fileList.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
@@ -158,25 +172,29 @@ public static class Commands
                 var normalized = name.Replace('\\', '/');
                 var match = files.FirstOrDefault(f =>
                     string.Equals(f.RelativePath, normalized, StringComparison.OrdinalIgnoreCase));
-                if (match is null)
+                if (match is not null) { selected.Add(match); continue; }
+                var secretMatch = secretContents.Values.FirstOrDefault(f =>
+                    string.Equals(f.RelativePath, normalized, StringComparison.OrdinalIgnoreCase));
+                if (secretMatch is not null)
                 {
-                    // One bad tick must not kill the whole pack: a selected
-                    // file may contain a secret-looking value (connection
-                    // string, password, key) or may have been deleted/moved
-                    // after it was ticked. Skip it, report it, build the rest.
-                    missingSelected.Add(skippedSecrets.Any(s =>
-                            string.Equals(s, normalized, StringComparison.OrdinalIgnoreCase))
-                        ? $"{normalized} — داخلش رمز/کلید/رشتهٔ اتصال دیده شد، برای امنیت وارد بسته نشد"
-                        : $"{normalized} — پیدا نشد (حذف یا جابه‌جا شده، یا مسیر پروژه عوض شده) و وارد بسته نشد");
+                    selected.Add(secretMatch);
+                    redactedSelected.Add(
+                        $"{secretMatch.RelativePath} — با رمز/کلید پوشانده‌شده ([REDACTED]) وارد بسته شد؛ خود فایل دست نخورده است");
                     continue;
                 }
-                selected.Add(match);
+                // One bad tick must not kill the whole pack: the file may
+                // have been deleted/moved after it was ticked, or be a
+                // secret-by-name file (appsettings, .env) that never packs.
+                missingSelected.Add(skippedSecrets.Any(s =>
+                        string.Equals(s, normalized, StringComparison.OrdinalIgnoreCase))
+                    ? $"{normalized} — فایل حساس است (مثل appsettings یا .env) و وارد بسته نمی‌شود"
+                    : $"{normalized} — پیدا نشد (حذف یا جابه‌جا شده، یا مسیر پروژه عوض شده) و وارد بسته نشد");
             }
             if (selected.Count == 0 && missingSelected.Count > 0)
                 throw new BridgeException(
                     "هیچ‌کدام از فایل‌های انتخاب‌شده وارد بسته نشدند:\n"
                     + string.Join("\n", missingSelected)
-                    + "\nفایل دیگری انتخاب کن، یا اگر آن فایل را لازم داری رمز/کلید داخلش را بردار و دوباره اسکن کن.");
+                    + "\nفایل دیگری انتخاب کن و دوباره «ساخت بسته» را بزن.");
         }
         if (a.Get("include") is { } include)
         {
@@ -359,12 +377,13 @@ public static class Commands
         }
 
         var skippedReport = new List<string>();
+        skippedReport.AddRange(redactedSelected);
         skippedReport.AddRange(missingSelected);
         skippedReport.AddRange(dropped.Select(d => $"{d} — به‌خاطر بودجهٔ توکن فقط امضایش آمد"));
         // No duplicates (a missing selected secret is already reported
         // above) and no noise about our own generated pack files.
         skippedReport.AddRange(skippedSecrets
-            .Where(d => !missingSelected.Any(m =>
+            .Where(d => !missingSelected.Concat(redactedSelected).Any(m =>
                 m.StartsWith(d + " —", StringComparison.OrdinalIgnoreCase)))
             .Where(d => Path.GetFileName(d) is not
                 ("context-pack.md" or "CONTINUE_PROJECT.md")

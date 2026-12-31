@@ -73,9 +73,19 @@ public static class Scanner
     public static bool ContainsSecret(string content) => SecretContent.IsMatch(content);
 
     /// <summary>Mask secret-looking values in text leaving the tool
-    /// (build logs, error packs, Repomix output).</summary>
-    public static string RedactSecrets(string text) =>
-        SecretContent.Replace(text, "[REDACTED]");
+    /// (build logs, error packs, Repomix output, and explicitly ticked
+    /// secret-bearing files). The extra passes catch the tail of a
+    /// connection string ("...;Password=value") that the detection
+    /// pattern only matches up to the user id.</summary>
+    public static string RedactSecrets(string text)
+    {
+        var masked = SecretContent.Replace(text, "[REDACTED]");
+        masked = Regex.Replace(masked,
+            @"(?i)\b(Password|Pwd)=[^;""'\s]+", "$1=[REDACTED]");
+        masked = Regex.Replace(masked,
+            @"(?i)\b(Server|Data Source)\s*=[^""'\n]*", "[REDACTED]");
+        return masked;
+    }
 
     public static List<ProjectFile> Scan(string root, BridgeConfig config) =>
         ScanDetailed(root, config).Files;
