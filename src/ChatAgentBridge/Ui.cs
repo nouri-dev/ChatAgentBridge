@@ -387,6 +387,7 @@ public static class Ui
                             "Reply changed after preview (or no preview was taken). Preview again, then apply.");
                     }
                     var backup = Patcher.Apply(project, plan);
+                    BridgeEvents.PatchApplied(project);
                     RecentProjects.Register(project);
                     var log = new StringBuilder();
                     log.AppendLine($"Applied {plan.Count} change(s). Backup: {backup}");
@@ -398,12 +399,14 @@ public static class Ui
                     {
                         ranAny = true;
                         exit = RunLogged(config.Build, project, log, config.TimeoutSeconds);
+                        BridgeEvents.BuildResult(project, exit == 0);
                         if (exit != 0) { failedCommand = config.Build; failedKind = "build"; }
                     }
                     if (exit == 0 && GetBool(root, "test") && config.Test is not null)
                     {
                         ranAny = true;
                         exit = RunLogged(config.Test, project, log, config.TimeoutSeconds);
+                        BridgeEvents.TestResult(project, exit == 0);
                         if (exit != 0) { failedCommand = config.Test; failedKind = "test"; }
                     }
                     log.AppendLine(exit == 0 ? "Done." : $"Command failed with exit code {exit}.");
