@@ -242,19 +242,32 @@ public static class Ui
                         });
                     var outFile = Path.Combine(project, ".chatbridge", "repomix-pack.md");
                     Directory.CreateDirectory(Path.GetDirectoryName(outFile)!);
+                    // Relative output path, no quotes: an absolute quoted
+                    // path gets mangled by cmd.exe /c argument quoting on
+                    // Windows (Repomix then tries to mkdir a path with a
+                    // quote inside it). Ignore Visual Studio/build/library
+                    // folders so locked .vs files and bootstrap/jquery do
+                    // not bloat or break the pack.
                     var exit = Util.RunShellCapture(
-                        $"repomix --output \"{outFile}\" --style markdown",
+                        "repomix --output .chatbridge/repomix-pack.md --style markdown"
+                        + " --ignore **/.vs/**,**/bin/**,**/obj/**,**/wwwroot/lib/**,.chatbridge/**,**/*.user",
                         project, out var log, 300, echo: false);
                     if (exit != 0 || !File.Exists(outFile))
-                        return Ok(new { installed = true, message = "Repomix خطا داد: " + log });
+                        return Ok(new
+                        {
+                            installed = true,
+                            message = "Repomix خطا داد. خلاصهٔ خطا: " + CleanToolLog(log)
+                                + " — دکمهٔ اصلی «ساخت بسته» بدون Repomix هم کار می‌کند.",
+                        });
                     var pack = Scanner.RedactSecrets(File.ReadAllText(outFile));
+                    var tokens = Util.EstimateTokens(pack);
                     return Ok(new
                     {
                         installed = true,
                         version = version.Trim(),
                         pack,
-                        tokens = Util.EstimateTokens(pack),
-                        message = "بستهٔ کامل پروژه با Repomix ساخته شد؛ اسرار را خودت هم یک نگاه بینداز قبل از ارسال.",
+                        tokens,
+                        message = $"بستهٔ کامل پروژه با Repomix ساخته شد (حدود {tokens:N0} توکن) و در .chatbridge/repomix-pack.md ذخیره شد؛ متن آن در کادر پایین است. قبل از ارسال، اسرار را خودت هم یک نگاه بینداز.",
                     });
                 }
                 case "/api/autofill":
@@ -640,6 +653,28 @@ public static class Ui
             .Replace("<", "\\u003c").Replace(">", "\\u003e")
             .Replace("&", "\\u0026")
             .Replace("\u2028", "\\u2028").Replace("\u2029", "\\u2029");
+
+    /// <summary>Strip ANSI color/spinner codes from an external tool's
+    /// output and keep only the lines that explain a failure, so the UI
+    /// never dumps thousands of garbled progress lines at the user.</summary>
+    private static string CleanToolLog(string log)
+    {
+        var clean = System.Text.RegularExpressions.Regex.Replace(
+            log, "\u001b\\[[0-9;?]*[A-Za-z]", "");
+        var lines = clean.Split('\n')
+            .Select(l => l.Trim())
+            .Where(l => l.Length > 0
+                && (l.Contains("Error", StringComparison.OrdinalIgnoreCase)
+                    || l.Contains("Failed", StringComparison.OrdinalIgnoreCase)
+                    || l.Contains("ENOENT", StringComparison.OrdinalIgnoreCase)
+                    || l.Contains("EBUSY", StringComparison.OrdinalIgnoreCase)))
+            .Distinct()
+            .Take(3)
+            .ToList();
+        return lines.Count > 0
+            ? string.Join(" | ", lines)
+            : "جزئیات خطا مشخص نیست.";
+    }
 
     private static string? GetString(JsonElement root, string name) =>
         root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
@@ -1230,8 +1265,9 @@ public static class Ui
           }
           async function repomixPack(){
             try{
+              packMessage('در حال ساخت بسته با Repomix…');
               const j = await api('/api/repomix', {path:$('path').value});
-              $('packInfo').textContent = j.message || '';
+              packMessage(j.message || '');
               if (j.pack) $('packText').value = j.pack;
             }catch(e){ showError(e); }
           }
