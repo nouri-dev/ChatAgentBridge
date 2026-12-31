@@ -108,6 +108,10 @@ public static class SelfTest
             Check("ui page renders with token",
                 uiPage.Status == 200 && uiPage.Payload.Contains("Chat")
                 && uiPage.Payload.Contains(uiToken));
+            Check("ui page has select-all for the file list",
+                uiPage.Payload.Contains("id=\"selectAll\"")
+                && uiPage.Payload.Contains("toggleSelectAll")
+                && uiPage.Payload.Contains("انتخاب همهٔ موارد"));
             Check("ui page refuses without token",
                 Ui.Handle("GET", "/", "", root, uiToken, host: "127.0.0.1:5317").Status == 403);
             // In-process server handle for the desktop shell: starts without

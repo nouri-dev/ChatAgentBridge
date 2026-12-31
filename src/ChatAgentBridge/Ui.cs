@@ -727,6 +727,10 @@ public static class Ui
             <label>جستجو در فایل‌ها (اسم یا متن داخل فایل)</label>
             <input type="text" id="filter" oninput="renderFiles()">
             <p class="muted" id="tokenMeter"></p>
+            <label style="display:flex;gap:8px;align-items:center;color:var(--text);font-size:14px;margin:10px 0 6px">
+              <input type="checkbox" id="selectAll" onchange="toggleSelectAll(this.checked)" disabled>
+              <span id="selectAllLabel">انتخاب همهٔ موارد</span>
+            </label>
             <div id="files" onchange="updateMeter();suggestRelated()"><span class="muted">اول اسکن کن.</span></div>
             <div id="relatedBox" style="display:none;margin-top:10px">
               <b>فایل‌های وابستهٔ پیشنهادی</b>
@@ -901,6 +905,7 @@ public static class Ui
               const key = (el.__faPh ??= el.placeholder);
               if (I18N[key]) el.placeholder = lang === 'en' ? I18N[key] : key;
             });
+            updateSelectAll();
           }
           function toggleLang(){
             lang = lang === 'fa' ? 'en' : 'fa';
@@ -985,6 +990,34 @@ public static class Ui
                 ' توکن از بودجهٔ ' + budget.toLocaleString() +
                 (tokens > budget ? ' — از بودجه بیشتر است؛ فایل کم کن یا بودجه را بالا ببر.' : ' — داخل بودجه است.')
               : 'هنوز فایلی انتخاب نشده است.';
+            updateSelectAll();
+          }
+          function visibleFileBoxes(){
+            return [...document.querySelectorAll('#files input[type=checkbox]')];
+          }
+          // Master checkbox above the file list: ticks/unticks every item
+          // currently shown, so with a search filter active it means
+          // "all shown items" and the label says so with the count.
+          function updateSelectAll(){
+            const box = $('selectAll');
+            if (!box) return;
+            const visible = visibleFileBoxes();
+            const checkedVisible = visible.filter(x => x.checked).length;
+            box.disabled = visible.length === 0;
+            box.checked = visible.length > 0 && checkedVisible === visible.length;
+            box.indeterminate = checkedVisible > 0 && checkedVisible < visible.length;
+            const filtered = $('filter').value.trim().length > 0;
+            $('selectAllLabel').textContent = lang === 'en'
+              ? (filtered
+                  ? 'Select all shown items (' + visible.length + ')'
+                  : 'Select all items (' + visible.length + ' files)')
+              : (filtered
+                  ? 'انتخاب همهٔ موارد نمایش‌داده‌شده (' + visible.length + ')'
+                  : 'انتخاب همهٔ موارد (' + visible.length + ' فایل)');
+          }
+          function toggleSelectAll(on){
+            visibleFileBoxes().forEach(x => { x.checked = on; });
+            updateMeter(); suggestRelated();
           }
           let searchTimer = null, contentHits = null;
           function renderFiles(){
@@ -1012,7 +1045,11 @@ public static class Ui
             clearTimeout(relatedTimer);
             relatedTimer = setTimeout(async () => {
               const files = [...document.querySelectorAll('#files input:checked')].map(x=>x.value);
-              if (!files.length) { $('relatedBox').style.display='none'; return; }
+              // Nothing left to suggest once everything is selected
+              // (e.g. via select-all); skip the related-files request.
+              if (!files.length || files.length >= allFiles.length) {
+                $('relatedBox').style.display='none'; return;
+              }
               try{
                 const j = await api('/api/related', {path:$('path').value, files});
                 lastRelated = j.related || [];
