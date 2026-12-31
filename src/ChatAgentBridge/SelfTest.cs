@@ -138,6 +138,21 @@ public static class SelfTest
             Check("ui scan lists files without secrets",
                 uiScan.Status == 200 && uiScan.Payload.Contains("Comment.cs")
                 && !uiScan.Payload.Contains("appsettings"));
+            // The pack written earlier (context-pack.md in the project root)
+            // must not come back in the scan, or select-all would embed the
+            // previous pack inside the next one.
+            Check("generated pack files are not scanned again",
+                !uiScan.Payload.Contains("context-pack.md"));
+            var uiPackEmptyTask = UiPost("/api/pack", UiBody(new
+            {
+                path = root, task = "", budget = 30000,
+                files = new[] { "Models/Comment.cs" },
+                mode = "feature", errorText = "", profile = "generic",
+                format = "patch",
+            }));
+            Check("ui pack refuses empty task with a clear message",
+                uiPackEmptyTask.Status == 400
+                && uiPackEmptyTask.Payload.Contains("متن کار خالی است"));
             var uiSearch = UiPost("/api/search",
                 UiBody(new { path = root, q = "class Comment" }));
             Check("content search finds file by inner text",

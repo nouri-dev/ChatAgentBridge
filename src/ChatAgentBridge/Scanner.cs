@@ -38,6 +38,9 @@ public static class Scanner
         "secrets.json", "*secrets*.json", "appsettings*.json",
         "id_rsa*", "*.pubxml.user", "*.user", "repomix-output.*",
         ".repomixignore", "credentials*", "*.kdbx",
+        // Our own generated packs: never scan/select/pack them again, or
+        // select-all embeds the previous pack inside the next one.
+        "context-pack.md", "context-pack-part*.md", "CONTINUE_PROJECT.md",
     ];
 
     // Content that marks a file as containing a credential. Such files are

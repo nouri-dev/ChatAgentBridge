@@ -288,8 +288,10 @@ public static class Ui
                 }
                 case "/api/pack":
                 {
-                    var task = GetString(root, "task")
-                        ?? throw new BridgeException("Task text is required.");
+                    var task = GetString(root, "task");
+                    if (string.IsNullOrWhiteSpace(task))
+                        throw new BridgeException(
+                            "متن کار خالی است؛ بنویس چه کاری می‌خواهی انجام شود تا بسته ساخته شود.");
                     var budget = GetInt(root, "budget", config.Budget);
                     var selected = GetStringArray(root, "files");
                     var outFile = Path.Combine(project, ".chatbridge", "ui-pack.md");
@@ -919,7 +921,23 @@ public static class Ui
             if (!r.ok) throw new Error(j.error || r.status);
             return j;
           }
-          function showError(e){ $('status').textContent = 'خطا: ' + e.message; $('log').textContent = 'خطا: ' + e.message; }
+          function showError(e){
+            // Show the error where the user is looking, not only in the
+            // page-top status line (easy to miss from the pack tab, which
+            // made a failed pack look like "nothing happened").
+            const msg = 'خطا: ' + e.message;
+            $('status').textContent = msg;
+            $('log').textContent = msg;
+            const info = $('packInfo');
+            info.textContent = msg;
+            info.style.color = '#ff8f8f';
+            info.scrollIntoView({behavior:'smooth', block:'center'});
+          }
+          function packMessage(msg){
+            const info = $('packInfo');
+            info.textContent = msg;
+            info.style.color = '';
+          }
           function showTab(name){
             for (const t of ['project','pack','review','memory','tasks','git']) {
               $('panel-' + t).classList.toggle('active', t === name);
@@ -1076,7 +1094,20 @@ public static class Ui
           function addRelated(btn){ tickFile(btn.dataset.path); suggestRelated(); }
           function addAllRelated(){ lastRelated.forEach(r=>tickFile(r.path)); suggestRelated(); }
           async function pack(){
+            if (!$('task').value.trim()) {
+              packMessage('اول بنویس چه کاری می‌خواهی انجام شود؛ بدون متن کار، بسته ساخته نمی‌شود.');
+              $('packInfo').style.color = '#ff8f8f';
+              $('task').focus();
+              return;
+            }
+            if (!$('path').value.trim()) {
+              packMessage('اول مسیر پوشهٔ پروژه را در تب «پروژه و اسکن» انتخاب کن.');
+              $('packInfo').style.color = '#ff8f8f';
+              showTab('project');
+              return;
+            }
             try{
+              packMessage('در حال ساخت بسته…');
               const files = [...document.querySelectorAll('#files input:checked')].map(x=>x.value);
               const j = await api('/api/pack', {path:$('path').value, task:$('task').value, budget:+$('budget').value, files, mode:$('mode').value, errorText:$('errorText').value, profile:$('profile').value, format:$('format').value});
               lastProfileUrl = j.profileUrl || '';
@@ -1085,7 +1116,8 @@ public static class Ui
                 : '';
               dossierId = j.dossierId || '';
               $('packText').value = j.pack;
-              $('packInfo').textContent = 'حدود ' + j.tokens.toLocaleString() + ' توکن از بودجهٔ ' + j.budget.toLocaleString() + '. کپی کن و در چت‌بات پیست کن.';
+              packMessage('بسته ساخته شد: حدود ' + j.tokens.toLocaleString() + ' توکن از بودجهٔ ' + j.budget.toLocaleString() +
+                '. متن بسته در کادر پایین است و در فایل .chatbridge/ui-pack.md داخل پوشهٔ پروژه هم ذخیره شد. «کپی بسته» را بزن و در چت‌بات پیست کن.');
               $('packSkipped').innerHTML = (j.skipped && j.skipped.length)
                 ? 'کامل نیامده‌اند:<br>' + j.skipped.map(x => escapeHtml(x)).join('<br>')
                 : '';
@@ -1119,10 +1151,16 @@ public static class Ui
           async function startWithChatbot(){
             await pack();
             if (!$('packText').value) return;
-            await navigator.clipboard.writeText($('packText').value);
+            try{
+              await navigator.clipboard.writeText($('packText').value);
+            }catch(e){
+              packMessage('بسته ساخته شد ولی کپی خودکار نشد؛ متن کادر پایین را دستی انتخاب و کپی کن.');
+              $('packText').select();
+              return;
+            }
             const p = PROFILES[$('profile').value] || PROFILES.generic;
             const url = lastProfileUrl || p.url;
-            $('packInfo').textContent = 'بسته کپی شد.' + (url ? ' صفحهٔ ' + p.name + ' باز شد؛ فقط پیست کن و بفرست.' : ' در چت‌بات پیست کن.');
+            packMessage('بسته کپی شد.' + (url ? ' صفحهٔ ' + p.name + ' باز شد؛ فقط پیست کن و بفرست.' : ' در چت‌بات پیست کن.'));
             if (url) window.open(url, '_blank');
           }
           async function checkpointPack(){
@@ -1170,8 +1208,18 @@ public static class Ui
             $('packInfo').textContent = 'بخش ' + (i+1) + ' کپی شد؛ در چت‌بات پیست کن و تیک ارسالش را بزن.';
           }
           async function copyPack(){
-            await navigator.clipboard.writeText($('packText').value);
-            $('packInfo').textContent = 'کپی شد. حالا در چت‌بات پیست کن.';
+            if (!$('packText').value) {
+              packMessage('هنوز بسته‌ای ساخته نشده؛ اول متن کار را بنویس و «ساخت بسته» را بزن.');
+              $('packInfo').style.color = '#ff8f8f';
+              return;
+            }
+            try{
+              await navigator.clipboard.writeText($('packText').value);
+              packMessage('کپی شد. حالا در چت‌بات پیست کن.');
+            }catch(e){
+              packMessage('کپی خودکار نشد؛ متن کادر پایین را دستی انتخاب و کپی کن.');
+              $('packText').select();
+            }
           }
           async function repomixPack(){
             try{
