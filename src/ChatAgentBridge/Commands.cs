@@ -150,16 +150,33 @@ public static class Commands
 
         // --- choose full-content files -----------------------------------
         var selected = new List<ProjectFile>();
+        var missingSelected = new List<string>();
         if (a.Get("files") is { } fileList)
         {
             foreach (var name in fileList.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
             {
+                var normalized = name.Replace('\\', '/');
                 var match = files.FirstOrDefault(f =>
-                    string.Equals(f.RelativePath, name.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase));
+                    string.Equals(f.RelativePath, normalized, StringComparison.OrdinalIgnoreCase));
                 if (match is null)
-                    throw new BridgeException($"File not found (or excluded as secret/ignored): {name}");
+                {
+                    // One bad tick must not kill the whole pack: a selected
+                    // file may contain a secret-looking value (connection
+                    // string, password, key) or may have been deleted/moved
+                    // after it was ticked. Skip it, report it, build the rest.
+                    missingSelected.Add(skippedSecrets.Any(s =>
+                            string.Equals(s, normalized, StringComparison.OrdinalIgnoreCase))
+                        ? $"{normalized} — داخلش رمز/کلید/رشتهٔ اتصال دیده شد، برای امنیت وارد بسته نشد"
+                        : $"{normalized} — پیدا نشد (حذف یا جابه‌جا شده، یا مسیر پروژه عوض شده) و وارد بسته نشد");
+                    continue;
+                }
                 selected.Add(match);
             }
+            if (selected.Count == 0 && missingSelected.Count > 0)
+                throw new BridgeException(
+                    "هیچ‌کدام از فایل‌های انتخاب‌شده وارد بسته نشدند:\n"
+                    + string.Join("\n", missingSelected)
+                    + "\nفایل دیگری انتخاب کن، یا اگر آن فایل را لازم داری رمز/کلید داخلش را بردار و دوباره اسکن کن.");
         }
         if (a.Get("include") is { } include)
         {
@@ -342,8 +359,18 @@ public static class Commands
         }
 
         var skippedReport = new List<string>();
+        skippedReport.AddRange(missingSelected);
         skippedReport.AddRange(dropped.Select(d => $"{d} — به‌خاطر بودجهٔ توکن فقط امضایش آمد"));
-        skippedReport.AddRange(skippedSecrets.Select(d => $"{d} — حساس تشخیص داده شد و وارد بسته نشد"));
+        // No duplicates (a missing selected secret is already reported
+        // above) and no noise about our own generated pack files.
+        skippedReport.AddRange(skippedSecrets
+            .Where(d => !missingSelected.Any(m =>
+                m.StartsWith(d + " —", StringComparison.OrdinalIgnoreCase)))
+            .Where(d => Path.GetFileName(d) is not
+                ("context-pack.md" or "CONTINUE_PROJECT.md")
+                && !Path.GetFileName(d).StartsWith("context-pack-part",
+                    StringComparison.OrdinalIgnoreCase))
+            .Select(d => $"{d} — حساس تشخیص داده شد و وارد بسته نشد"));
         skippedReport.AddRange(scan.Skipped.Select(d => $"{d.RelativePath} — {d.Reason}"));
         if (skippedReport.Count > 0)
         {

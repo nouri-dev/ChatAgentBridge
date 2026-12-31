@@ -1106,6 +1106,13 @@ public static class Ui
               showTab('project');
               return;
             }
+            // A budget in the millions (extra zeros) makes a pack no
+            // chatbot can read; cap it and say so in the result message.
+            let budgetNote = '';
+            if (+$('budget').value > 200000) {
+              $('budget').value = 200000;
+              budgetNote = ' بودجهٔ توکن خیلی بزرگ بود و روی 200,000 گذاشته شد؛ برای کار معمولی 30,000 کافی است.';
+            }
             try{
               packMessage('در حال ساخت بسته…');
               const files = [...document.querySelectorAll('#files input:checked')].map(x=>x.value);
@@ -1117,7 +1124,7 @@ public static class Ui
               dossierId = j.dossierId || '';
               $('packText').value = j.pack;
               packMessage('بسته ساخته شد: حدود ' + j.tokens.toLocaleString() + ' توکن از بودجهٔ ' + j.budget.toLocaleString() +
-                '. متن بسته در کادر پایین است و در فایل .chatbridge/ui-pack.md داخل پوشهٔ پروژه هم ذخیره شد. «کپی بسته» را بزن و در چت‌بات پیست کن.');
+                '. متن بسته در کادر پایین است و در فایل .chatbridge/ui-pack.md داخل پوشهٔ پروژه هم ذخیره شد. «کپی بسته» را بزن و در چت‌بات پیست کن.' + budgetNote);
               $('packSkipped').innerHTML = (j.skipped && j.skipped.length)
                 ? 'کامل نیامده‌اند:<br>' + j.skipped.map(x => escapeHtml(x)).join('<br>')
                 : '';
